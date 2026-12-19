@@ -1,6 +1,6 @@
 pkgbase = vpn-geo
 	pkgdesc = Proxy-aware cross-distro mirror accelerator for Linux package managers
-	pkgver = 5.0.3
+	pkgver = 5.0.4
 	pkgrel = 1
 	url = https://github.com/zhangyucheng1014-dev/vpn-geo
 	arch = x86_64
@@ -18,7 +18,7 @@ pkgbase = vpn-geo
 	optdepends = npm: Node.js package registry and proxy management
 	optdepends = pnpm: pnpm registry and proxy management
 	optdepends = yarn: Yarn v1/Berry registry and proxy management
-	source = vpn-geo-5.0.3.tar.gz::https://github.com/zhangyucheng1014-dev/vpn-geo/archive/refs/tags/v5.0.3.tar.gz
+	source = vpn-geo-5.0.4.tar.gz::https://github.com/zhangyucheng1014-dev/vpn-geo/archive/refs/tags/v5.0.4.tar.gz
 	sha256sums = SKIP
 
 pkgname = vpn-geo

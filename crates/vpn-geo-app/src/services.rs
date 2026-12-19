@@ -74,15 +74,7 @@ async fn scan_locked<P: AppPorts>(app: &App<P>, options: ScanOptions) -> AppResu
         .as_ref()
         .map(|candidate| candidate.endpoint.clone());
 
-    let mut installed = app.ports.user_managers().detect().await?;
-    for manager in app.ports.system_managers().detect().await? {
-        if !installed.contains(&manager) {
-            installed.push(manager);
-        }
-    }
-    if !app.config.managers.enabled.is_empty() {
-        installed.retain(|manager| app.config.managers.enabled.contains(manager));
-    }
+    let installed = detect_managers(app).await?;
 
     let mirror_ecosystems = canonical_mirror_ecosystems(&installed);
     let mut selections = Vec::new();
@@ -144,66 +136,15 @@ async fn scan_locked<P: AppPorts>(app: &App<P>, options: ScanOptions) -> AppResu
         }
     }
 
-    let user_managers: Vec<_> = installed
-        .iter()
-        .copied()
-        .filter(|manager| manager.is_user_level())
-        .collect();
-    let system_managers: Vec<_> = installed
-        .iter()
-        .copied()
-        .filter(|manager| manager.is_system_level())
-        .collect();
-    let user_mirror_set: HashSet<_> = user_managers
-        .iter()
-        .filter_map(|manager| canonical_mirror(*manager))
-        .collect();
-    let system_mirror_set: HashSet<_> = system_managers
-        .iter()
-        .filter_map(|manager| canonical_mirror(*manager))
-        .collect();
-
-    let mut applied = Vec::new();
-    if app.config.managers.apply_user && !user_managers.is_empty() {
-        let plan = ManagerApplyPlan {
-            proxied,
-            proxy: proxy_endpoint.clone(),
-            managers: user_managers,
-            selections: selections
-                .iter()
-                .filter(|selection| user_mirror_set.contains(&selection.ecosystem))
-                .cloned()
-                .collect(),
-        };
-        match app.ports.user_managers().apply(&plan).await {
-            Ok(reports) => applied.extend(reports),
-            Err(error) => warnings.push(format!("user configuration update failed: {error}")),
-        }
-    }
-    if app.config.managers.apply_system && !system_managers.is_empty() {
-        let mut system_managers = system_managers;
-        if system_managers
-            .iter()
-            .any(|manager| matches!(manager, Ecosystem::Yay | Ecosystem::Paru))
-            && !system_managers.contains(&Ecosystem::Pacman)
-        {
-            system_managers.push(Ecosystem::Pacman);
-        }
-        let plan = ManagerApplyPlan {
-            proxied,
-            proxy: proxy_endpoint.clone(),
-            managers: system_managers,
-            selections: selections
-                .iter()
-                .filter(|selection| system_mirror_set.contains(&selection.ecosystem))
-                .cloned()
-                .collect(),
-        };
-        match app.ports.system_apply().apply(&plan).await {
-            Ok(reports) => applied.extend(reports),
-            Err(error) => warnings.push(format!("system configuration update failed: {error}")),
-        }
-    }
+    let applied = apply_manager_plans(
+        app,
+        &installed,
+        &selections,
+        proxied,
+        proxy_endpoint.as_ref(),
+        &mut warnings,
+    )
+    .await;
 
     let report = ScanReport {
         generated_at: now,
@@ -231,6 +172,115 @@ async fn scan_locked<P: AppPorts>(app: &App<P>, options: ScanOptions) -> AppResu
     }
     app.ports.state().save(&state).await?;
     Ok(report)
+}
+
+async fn detect_managers<P: AppPorts>(app: &App<P>) -> AppResult<Vec<Ecosystem>> {
+    let mut installed = app.ports.user_managers().detect().await?;
+    for manager in app.ports.system_managers().detect().await? {
+        if !installed.contains(&manager) {
+            installed.push(manager);
+        }
+    }
+    if !app.config.managers.enabled.is_empty() {
+        installed.retain(|manager| app.config.managers.enabled.contains(manager));
+    }
+    Ok(installed)
+}
+
+async fn apply_manager_plans<P: AppPorts>(
+    app: &App<P>,
+    installed: &[Ecosystem],
+    selections: &[SelectionResult],
+    proxied: bool,
+    proxy: Option<&ProxyEndpoint>,
+    warnings: &mut Vec<String>,
+) -> Vec<ApplyReport> {
+    let user_managers: Vec<_> = installed
+        .iter()
+        .copied()
+        .filter(|manager| manager.is_user_level())
+        .collect();
+    let system_managers: Vec<_> = installed
+        .iter()
+        .copied()
+        .filter(|manager| manager.is_system_level())
+        .collect();
+    let user_mirror_set: HashSet<_> = user_managers
+        .iter()
+        .filter_map(|manager| canonical_mirror(*manager))
+        .collect();
+    let system_mirror_set: HashSet<_> = system_managers
+        .iter()
+        .filter_map(|manager| canonical_mirror(*manager))
+        .collect();
+
+    let mut applied = Vec::new();
+    if app.config.managers.apply_user && !user_managers.is_empty() {
+        let plan = ManagerApplyPlan {
+            proxied,
+            proxy: proxy.cloned(),
+            managers: user_managers,
+            selections: selections
+                .iter()
+                .filter(|selection| user_mirror_set.contains(&selection.ecosystem))
+                .cloned()
+                .collect(),
+        };
+        match app.ports.user_managers().apply(&plan).await {
+            Ok(reports) => applied.extend(reports),
+            Err(error) => warnings.push(format!("user configuration update failed: {error}")),
+        }
+    }
+    if app.config.managers.apply_system && !system_managers.is_empty() {
+        let mut system_managers = system_managers;
+        if system_managers
+            .iter()
+            .any(|manager| matches!(manager, Ecosystem::Yay | Ecosystem::Paru))
+            && !system_managers.contains(&Ecosystem::Pacman)
+        {
+            system_managers.push(Ecosystem::Pacman);
+        }
+        let plan = ManagerApplyPlan {
+            proxied,
+            proxy: proxy.cloned(),
+            managers: system_managers,
+            selections: selections
+                .iter()
+                .filter(|selection| system_mirror_set.contains(&selection.ecosystem))
+                .cloned()
+                .collect(),
+        };
+        match app.ports.system_apply().apply(&plan).await {
+            Ok(reports) => applied.extend(reports),
+            Err(error) => warnings.push(format!("system configuration update failed: {error}")),
+        }
+    }
+    applied
+}
+
+async fn reconcile_runtime_configuration<P: AppPorts>(
+    app: &App<P>,
+    report: &ScanReport,
+    proxy: Option<&ProxyEndpoint>,
+) -> AppResult<()> {
+    let installed = detect_managers(app).await?;
+    let mut warnings = Vec::new();
+    let applied = apply_manager_plans(
+        app,
+        &installed,
+        &report.selections,
+        proxy.is_some(),
+        proxy,
+        &mut warnings,
+    )
+    .await;
+    for warning in warnings {
+        warn!("initial configuration reconciliation: {warning}");
+    }
+    if applied.iter().any(|item| item.changed) {
+        info!("reconciled runtime proxy/mirror files from last scan without re-benchmarking");
+    }
+    Ok(())
 }
 
 fn merge_candidates_with_live<P: AppPorts>(
@@ -699,7 +749,20 @@ async fn daemon_locked<P: AppPorts>(app: &App<P>) -> AppResult<()> {
         match resolve_egress_quick(app, false, &mut warnings).await {
             Ok((proxy, probe)) => {
                 let observation = observation_key(proxy.as_ref(), &probe);
-                initial_scan_needed = debouncer.observe(observation).is_some();
+                let had_stable_observation = debouncer.stable().is_some();
+                let previously_stable = debouncer.stable() == Some(&observation);
+                let changed = debouncer.observe(observation).is_some();
+                initial_scan_needed = !had_stable_observation || changed;
+                if !initial_scan_needed && previously_stable {
+                    if let Some(report) = state.last_report.as_ref() {
+                        let proxy_endpoint = proxy.as_ref().map(|candidate| &candidate.endpoint);
+                        if let Err(error) =
+                            reconcile_runtime_configuration(app, report, proxy_endpoint).await
+                        {
+                            warn!("initial configuration reconciliation failed: {error}");
+                        }
+                    }
+                }
             }
             Err(error) => warn!("initial egress probe failed: {error}"),
         }
@@ -1213,6 +1276,42 @@ mod tests {
         .unwrap();
         assert!(!report.proxied);
         assert_eq!(report.exit_country.as_deref(), Some("US"));
+    }
+
+    #[tokio::test]
+    async fn startup_reconciliation_reapplies_without_rebenchmarking() {
+        let app = App::new(Config::default(), PathBuf::from("test.toml"), fakes(true));
+        let report = scan(
+            &app,
+            ScanOptions {
+                direct: false,
+                refresh: true,
+            },
+        )
+        .await
+        .unwrap();
+        app.ports.user.applied.lock().unwrap().clear();
+        app.ports.system_apply.applied.lock().unwrap().clear();
+        let full_before = app.ports.geoip.full.load(Ordering::Relaxed);
+        let quick_before = app.ports.geoip.quick.load(Ordering::Relaxed);
+
+        let proxy = ProxyEndpoint::parse("http://127.0.0.1:7897").unwrap();
+        reconcile_runtime_configuration(&app, &report, Some(&proxy))
+            .await
+            .unwrap();
+
+        assert_eq!(app.ports.geoip.full.load(Ordering::Relaxed), full_before);
+        assert_eq!(app.ports.geoip.quick.load(Ordering::Relaxed), quick_before);
+        let user_plans = app.ports.user.applied.lock().unwrap();
+        let system_plans = app.ports.system_apply.applied.lock().unwrap();
+        assert_eq!(user_plans.len(), 1);
+        assert_eq!(system_plans.len(), 1);
+        assert!(user_plans[0].proxied);
+        assert!(system_plans[0].proxied);
+        assert_eq!(user_plans[0].selections.len(), 1);
+        assert_eq!(user_plans[0].selections[0].ecosystem, Ecosystem::Npm);
+        assert_eq!(system_plans[0].selections.len(), 1);
+        assert_eq!(system_plans[0].selections[0].ecosystem, Ecosystem::Pacman);
     }
 
     #[test]

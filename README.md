@@ -29,6 +29,7 @@
 4. 选源规则是“国家优先，再测速”：先测出口国家的源；同国候选少于 3 个或全部失败时扩展到同地区，再扩展到全球。按 `吞吐量 / ln(1 + 延迟)` 排序，保留前 5 个可用源作为回退。
 5. 代理开启时，为已管理下载工具写入代理配置；代理关闭或不可用时，恢复直连配置并用直连重新测速。
 6. 所有变更自动完成，不需要交互确认；结果写入 systemd journal、状态文件和 `vpn-geo logs`。
+7. 守护进程启动时会复用上次镜像选择对齐运行时代理文件、包装器和环境配置，但不会重新测速；因此重启或重新登录后 `/run/vpn-geo/proxy.env` 仍会恢复。
 
 ### 性能与流量
 
@@ -39,6 +40,7 @@
 - 镜像目录缓存 24 小时；IP 变化只重新测速和切换源，不重复拉取大型官方目录。daemon 带单实例锁，重复启动不会叠加流量。
 - 代理探测单次默认最多等 5 秒，假死代理会较快回退直连；如果代理出口 IP 高频旋转，可把 `stable_samples` 设为 `2`，只接受连续两次一致的 IP。
 - daemon 使用较低 CPU/IO 优先级、内存上限和重启次数限制；配置错误不会无限重启。
+- 系统助手保留运行目录，守护启动时自动恢复运行时文件，重启后 pacman/yay/paru 不会丢失代理而重新产生测速流量。
 
 ## 命令
 
@@ -113,7 +115,7 @@ curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/latest/downl
 需要固定版本时，将 URL 中的 `latest/download` 换成对应标签，例如：
 
 ```bash
-curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/download/v5.0.3/vpn-geo-install.sh | sudo bash
+curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/download/v5.0.4/vpn-geo-install.sh | sudo bash
 ```
 
 安装脚本本身只是一个下载和执行入口：它会下载当前架构的 Release 压缩包，核对 `.sha256` 校验值，执行一次二进制 `--version` 检查，再安装 `/usr/bin/vpn-geo`、systemd 单元和 tmpfiles 配置。启用系统助手和全局用户服务后，如果当前登录会话可用，会直接重启用户守护进程；否则下次桌面登录自动启动。

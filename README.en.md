@@ -34,6 +34,7 @@ The program detects the distribution and installed managers at startup and only 
 - Mirror catalogs are cached for 24 hours, so an IP change only re-benchmarks candidates. A daemon singleton lock prevents duplicate background instances.
 - Proxy probes are capped at 5 seconds so a hung proxy falls back to direct mode promptly. For rapidly rotating exit IPs, set `stable_samples = 2` to require two matching observations.
 - After package installation, the privileged helper starts at boot and the user daemon auto-starts at desktop login. It runs silently under low CPU/IO priority and bounded restart limits.
+- On daemon startup, the last mirror selections are reconciled into runtime proxy files, wrappers, and environment configuration without re-benchmarking, so `/run/vpn-geo/proxy.env` is restored after a reboot or re-login.
 
 ## Commands
 
@@ -77,7 +78,7 @@ curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/latest/downl
 For a pinned release, replace `latest/download` with the release tag:
 
 ```bash
-curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/download/v5.0.3/vpn-geo-install.sh | sudo bash
+curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/download/v5.0.4/vpn-geo-install.sh | sudo bash
 ```
 
 If the current shell sets `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY`, the installer restores those proxy variables from its invoking `sudo` process before downloading release assets. Other environment variables are not imported.
