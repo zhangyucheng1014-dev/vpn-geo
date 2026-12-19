@@ -21,7 +21,7 @@ pub struct HttpGeoIpGateway;
 
 #[derive(Debug, Deserialize)]
 struct GenericResponse {
-    #[serde(default)]
+    #[serde(default, alias = "ipAddress")]
     ip: Option<String>,
     #[serde(default)]
     query: Option<String>,
@@ -257,6 +257,20 @@ mod tests {
         let location = parse_response("https://ipapi.co/json/", ipapi).unwrap();
         assert_eq!(location.country_code, "DE");
         assert_eq!(location.ip_hash.unwrap().len(), 16);
+    }
+
+    #[test]
+    fn parses_freeipapi_shape() {
+        let body = br#"{
+            "ipAddress": "203.0.113.20",
+            "countryCode": "SG",
+            "latitude": 1.3521,
+            "longitude": 103.8198
+        }"#;
+        let location = parse_response("https://free.freeipapi.com/api/v1/json", body).unwrap();
+        assert_eq!(location.country_code, "SG");
+        assert_eq!(location.latitude, 1.3521);
+        assert_eq!(location.ip_hash.as_deref(), Some("89d523ed9039790f"));
     }
 
     #[test]

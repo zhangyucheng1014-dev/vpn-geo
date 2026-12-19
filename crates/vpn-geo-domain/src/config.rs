@@ -435,8 +435,8 @@ fn resolve_country_region(
 pub fn default_geoip_urls() -> &'static [&'static str] {
     &[
         "https://ipwho.is/",
-        "https://ipapi.co/json/",
-        "https://ip-api.com/json/?fields=status,countryCode,lat,lon,query,message",
+        "https://api.ip.sb/geoip",
+        "https://free.freeipapi.com/api/v1/json",
     ]
 }
 

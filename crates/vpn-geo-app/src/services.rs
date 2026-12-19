@@ -395,32 +395,7 @@ async fn resolve_egress_with<P: AppPorts>(
                 end += 1;
             }
             let group = &unique[index..end];
-            let probes = group.iter().map(|candidate| {
-                let endpoint = &candidate.endpoint;
-                async move {
-                    let result = if quick {
-                        app.ports
-                            .geoip()
-                            .probe_quick(&app.config, Some(endpoint))
-                            .await
-                    } else {
-                        app.ports.geoip().probe(&app.config, Some(endpoint)).await
-                    };
-                    result.map(|probe| (candidate.clone(), probe))
-                }
-            });
-            let outcomes = join_all(probes).await;
-            let mut successes = Vec::new();
-            for outcome in outcomes {
-                match outcome {
-                    Ok(value) => successes.push(value),
-                    Err(error) => debug!("proxy candidate failed: {error}"),
-                }
-            }
-            if let Some((candidate, probe)) = successes
-                .into_iter()
-                .min_by(|left, right| left.1.latency_ms.total_cmp(&right.1.latency_ms))
-            {
+            if let Some((candidate, probe)) = probe_proxy_group(app, group, quick).await {
                 return Ok((Some(candidate), probe));
             }
             index = end;
@@ -434,6 +409,88 @@ async fn resolve_egress_with<P: AppPorts>(
         app.ports.geoip().probe(&app.config, None).await?
     };
     Ok((None, probe))
+}
+
+async fn probe_proxy_group<P: AppPorts>(
+    app: &App<P>,
+    group: &[ProxyCandidate],
+    quick: bool,
+) -> Option<(ProxyCandidate, GeoIpProbe)> {
+    let mut routes: Vec<(String, Vec<ProxyCandidate>)> = Vec::new();
+    for candidate in group {
+        let route_id = candidate.endpoint.route_id();
+        if let Some((_, existing)) = routes.iter_mut().find(|(id, _)| *id == route_id) {
+            existing.push(candidate.clone());
+        } else {
+            routes.push((route_id, vec![candidate.clone()]));
+        }
+    }
+
+    let primary: Vec<ProxyCandidate> = routes
+        .iter()
+        .filter_map(|(_, candidates)| candidates.first().cloned())
+        .collect();
+    let outcomes = join_all(primary.iter().map(|candidate| async {
+        let result = probe_candidate(app, candidate, quick).await;
+        (candidate.clone(), result)
+    }))
+    .await;
+    let mut first_success = None;
+    let mut failed_routes = Vec::new();
+    for (index, (candidate, outcome)) in outcomes.into_iter().enumerate() {
+        match outcome {
+            Ok(probe) => {
+                if first_success.is_none() {
+                    first_success = Some((candidate, probe));
+                }
+            }
+            Err(error) => {
+                debug!("proxy candidate failed: {error}");
+                failed_routes.push(index);
+            }
+        }
+    }
+    if first_success.is_some() {
+        return first_success;
+    }
+
+    let fallbacks: Vec<ProxyCandidate> = failed_routes
+        .iter()
+        .flat_map(|index| routes[*index].1.iter().skip(1).cloned())
+        .collect();
+    if fallbacks.is_empty() {
+        return None;
+    }
+    let outcomes = join_all(fallbacks.iter().map(|candidate| async {
+        let result = probe_candidate(app, candidate, quick).await;
+        (candidate.clone(), result)
+    }))
+    .await;
+    for (candidate, outcome) in outcomes {
+        match outcome {
+            Ok(probe) => return Some((candidate, probe)),
+            Err(error) => debug!("proxy candidate failed: {error}"),
+        }
+    }
+    None
+}
+
+async fn probe_candidate<P: AppPorts>(
+    app: &App<P>,
+    candidate: &ProxyCandidate,
+    quick: bool,
+) -> AppResult<GeoIpProbe> {
+    if quick {
+        app.ports
+            .geoip()
+            .probe_quick(&app.config, Some(&candidate.endpoint))
+            .await
+    } else {
+        app.ports
+            .geoip()
+            .probe(&app.config, Some(&candidate.endpoint))
+            .await
+    }
 }
 
 pub async fn list_mirrors<P: AppPorts>(
@@ -722,7 +779,7 @@ async fn daemon_locked<P: AppPorts>(app: &App<P>) -> AppResult<()> {
 fn observation_key(proxy: Option<&ProxyCandidate>, probe: &GeoIpProbe) -> ObservationKey {
     ObservationKey {
         proxied: proxy.is_some(),
-        proxy: proxy.map(|candidate| candidate.endpoint.redacted()),
+        proxy: proxy.map(|candidate| candidate.endpoint.route_id()),
         country_code: Some(probe.location.country_code.clone()),
         fingerprint: probe.location.ip_hash.clone(),
     }
@@ -822,7 +879,7 @@ mod tests {
     use async_trait::async_trait;
     use vpn_geo_domain::model::{
         ApplyReport, BenchmarkResult, Ecosystem, GeoIpProbe, Location, ManagerStatus,
-        MirrorCandidate, ProxyCandidate, ProxyEndpoint, ProxySource,
+        MirrorCandidate, ProxyCandidate, ProxyEndpoint, ProxyScheme, ProxySource,
     };
 
     use super::*;
@@ -844,10 +901,11 @@ mod tests {
     struct FakeGeoIp {
         full: AtomicUsize,
         quick: AtomicUsize,
+        second_faster: bool,
     }
 
     impl FakeGeoIp {
-        fn sample(proxy: Option<&ProxyEndpoint>) -> GeoIpProbe {
+        fn sample(proxy: Option<&ProxyEndpoint>, latency_ms: f64) -> GeoIpProbe {
             GeoIpProbe {
                 location: Location {
                     country_code: if proxy.is_some() { "JP" } else { "US" }.to_owned(),
@@ -864,7 +922,7 @@ mod tests {
                         .to_owned(),
                     ),
                 },
-                latency_ms: 10.0,
+                latency_ms,
             }
         }
     }
@@ -877,7 +935,14 @@ mod tests {
             proxy: Option<&ProxyEndpoint>,
         ) -> AppResult<GeoIpProbe> {
             self.full.fetch_add(1, Ordering::Relaxed);
-            Ok(Self::sample(proxy))
+            let latency_ms = if self.second_faster
+                && proxy.is_some_and(|endpoint| endpoint.scheme == ProxyScheme::Socks5)
+            {
+                1.0
+            } else {
+                100.0
+            };
+            Ok(Self::sample(proxy, latency_ms))
         }
 
         async fn probe_quick(
@@ -886,7 +951,14 @@ mod tests {
             proxy: Option<&ProxyEndpoint>,
         ) -> AppResult<GeoIpProbe> {
             self.quick.fetch_add(1, Ordering::Relaxed);
-            Ok(Self::sample(proxy))
+            let latency_ms = if self.second_faster
+                && proxy.is_some_and(|endpoint| endpoint.scheme == ProxyScheme::Socks5)
+            {
+                1.0
+            } else {
+                100.0
+            };
+            Ok(Self::sample(proxy, latency_ms))
         }
     }
 
@@ -1160,5 +1232,69 @@ mod tests {
         assert_eq!(probe.location.country_code, "JP");
         assert_eq!(app.ports.geoip.full.load(Ordering::Relaxed), 0);
         assert!(app.ports.geoip.quick.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[tokio::test]
+    async fn equal_priority_proxy_selection_is_deterministic() {
+        let mut ports = fakes(true);
+        ports.proxy = FakeProxy(vec![
+            ProxyCandidate::new(
+                ProxyEndpoint::parse("http://127.0.0.1:7897").unwrap(),
+                ProxySource::Gnome,
+            ),
+            ProxyCandidate::new(
+                ProxyEndpoint::parse("socks5://127.0.0.1:7898").unwrap(),
+                ProxySource::Kde,
+            ),
+        ]);
+        ports.geoip.second_faster = true;
+        let app = App::new(Config::default(), PathBuf::from("test.toml"), ports);
+        let mut warnings = Vec::new();
+        let (proxy, _) = resolve_egress_quick(&app, false, &mut warnings)
+            .await
+            .unwrap();
+        let proxy = proxy.unwrap();
+        assert_eq!(proxy.source, ProxySource::Gnome);
+        assert_eq!(proxy.endpoint.scheme, ProxyScheme::Http);
+        assert_eq!(app.ports.geoip.quick.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn same_proxy_authority_is_probed_once_across_schemes() {
+        let mut ports = fakes(true);
+        ports.proxy = FakeProxy(vec![
+            ProxyCandidate::new(
+                ProxyEndpoint::parse("http://127.0.0.1:7897").unwrap(),
+                ProxySource::Gnome,
+            ),
+            ProxyCandidate::new(
+                ProxyEndpoint::parse("socks5://127.0.0.1:7897").unwrap(),
+                ProxySource::Kde,
+            ),
+        ]);
+        let app = App::new(Config::default(), PathBuf::from("test.toml"), ports);
+        let mut warnings = Vec::new();
+        let (proxy, _) = resolve_egress_quick(&app, false, &mut warnings)
+            .await
+            .unwrap();
+        assert_eq!(proxy.unwrap().source, ProxySource::Gnome);
+        assert_eq!(app.ports.geoip.quick.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn observation_key_ignores_same_authority_scheme() {
+        let http = ProxyCandidate::new(
+            ProxyEndpoint::parse("http://127.0.0.1:7897").unwrap(),
+            ProxySource::Gnome,
+        );
+        let socks = ProxyCandidate::new(
+            ProxyEndpoint::parse("socks5://127.0.0.1:7897").unwrap(),
+            ProxySource::Kde,
+        );
+        let probe = FakeGeoIp::sample(Some(&http.endpoint), 10.0);
+        assert_eq!(
+            observation_key(Some(&http), &probe),
+            observation_key(Some(&socks), &probe)
+        );
     }
 }

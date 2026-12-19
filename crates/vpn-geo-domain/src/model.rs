@@ -191,6 +191,15 @@ impl ProxyEndpoint {
             )
         }
     }
+
+    pub fn route_id(&self) -> String {
+        let authority_host = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        format!("{authority_host}:{}", self.port)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -439,9 +448,21 @@ mod tests {
         assert_eq!(proxy.host, "127.0.0.1");
         assert_eq!(proxy.port, 7897);
         assert_eq!(proxy.redacted(), "socks5://***@127.0.0.1:7897");
+        assert_eq!(proxy.route_id(), "127.0.0.1:7897");
         let reparsed = ProxyEndpoint::parse(&proxy.to_url_string()).unwrap();
         assert_eq!(reparsed.username.as_deref(), Some("alice"));
         assert_eq!(reparsed.password.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn proxy_route_id_ignores_scheme_and_credentials() {
+        let http = ProxyEndpoint::parse("http://127.0.0.1:7897").unwrap();
+        let socks = ProxyEndpoint::parse("socks5://alice:secret@127.0.0.1:7897").unwrap();
+        let other = ProxyEndpoint::parse("socks5://127.0.0.1:7890").unwrap();
+        let ipv6 = ProxyEndpoint::parse("http://[::1]:7897").unwrap();
+        assert_eq!(http.route_id(), socks.route_id());
+        assert_ne!(http.route_id(), other.route_id());
+        assert_eq!(ipv6.route_id(), "[::1]:7897");
     }
 
     #[test]

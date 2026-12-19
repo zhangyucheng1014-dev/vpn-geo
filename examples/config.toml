@@ -19,8 +19,8 @@ loopback_ports = [7890, 7891, 7897, 1080, 10808, 2080, 20171, 8080]
 [geoip]
 urls = [
   "https://ipwho.is/",
-  "https://ipapi.co/json/",
-  "https://ip-api.com/json/?fields=status,countryCode,lat,lon,query,message",
+  "https://api.ip.sb/geoip",
+  "https://free.freeipapi.com/api/v1/json",
 ]
 timeout = "10s"
 min_agreement = 2

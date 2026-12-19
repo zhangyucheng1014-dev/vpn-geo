@@ -24,10 +24,12 @@ The program detects the distribution and installed managers at startup and only 
 
 - Proxy discovery order: explicit config, proxy environment variables, GNOME/KDE/openSUSE system proxy, then common loopback ports.
 - Every candidate is verified with real GeoIP requests. HTTP, HTTPS, and SOCKS5 are supported without depending on a specific proxy client API.
+- Equal-priority candidates are selected deterministically in discovery order. HTTP and SOCKS5 views of the same `host:port` are grouped as one route, preventing protocol-view flapping from triggering repeated scans.
 - A single-source lightweight IP check runs every 30 seconds. When the public IP, egress country, proxy state, or proxy address is unchanged, no benchmark runs. A change triggers one full detection and benchmark. Periodic re-benchmarking is disabled by default and can be enabled with `rebenchmark_interval`.
 - Mirror selection is country-first: test mirrors in the egress country; if fewer than three exist or all fail, expand to the same region and then globally. Candidates are ranked by `throughput / ln(1 + latency)`.
 - Changes are applied automatically without prompts and logged to systemd journal and state files.
 - In steady state the daemon sends one single-source IP request every 30 seconds; unchanged IPs trigger no benchmark or catalog refresh.
+- HTTP and SOCKS5 candidates on the same `host:port` are merged into one route; alternate schemes are only tried when no preferred route responds.
 - Existing environment or desktop proxy endpoints skip loopback scanning. A full default scan tests at most 8 candidates with 2 samples of up to 2 MiB and parallelism 2.
 - Mirror catalogs are cached for 24 hours, so an IP change only re-benchmarks candidates. A daemon singleton lock prevents duplicate background instances.
 - Proxy probes are capped at 5 seconds so a hung proxy falls back to direct mode promptly. For rapidly rotating exit IPs, set `stable_samples = 2` to require two matching observations.
@@ -75,7 +77,7 @@ curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/latest/downl
 For a pinned release, replace `latest/download` with the release tag:
 
 ```bash
-curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/download/v5.0.1/vpn-geo-install.sh | sudo bash
+curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/download/v5.0.2/vpn-geo-install.sh | sudo bash
 ```
 
 To inspect the installer before running it:

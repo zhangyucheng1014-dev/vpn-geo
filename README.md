@@ -24,6 +24,7 @@
 
 1. 代理发现顺序：显式配置 → 代理环境变量 → GNOME/KDE/openSUSE 系统代理 → 常见本机回环端口（`7890/7891/7897/1080/10808/2080/20171/8080`）。
 2. 每个代理候选都会通过真实 GeoIP 请求验证；支持 HTTP、HTTPS 和 SOCKS5，不依赖 Clash/Mihomo 控制接口。
+   同优先级的候选按发现顺序稳定选择；同一 `host:port` 的 HTTP/SOCKS 视图会合并为一个路由，避免协议视图抖动导致反复切换。
 3. 每 30 秒只做一次单源轻量 IP 检查；IP、出口国家、代理开关或代理地址不变时不做任何测速。发生变化时完整检测一次、测速一次并应用结果。默认不设定时重测；如需周期校准可设置 `rebenchmark_interval`。
 4. 选源规则是“国家优先，再测速”：先测出口国家的源；同国候选少于 3 个或全部失败时扩展到同地区，再扩展到全球。按 `吞吐量 / ln(1 + 延迟)` 排序，保留前 5 个可用源作为回退。
 5. 代理开启时，为已管理下载工具写入代理配置；代理关闭或不可用时，恢复直连配置并用直连重新测速。
@@ -32,6 +33,7 @@
 ### 性能与流量
 
 - 后台稳态每 30 秒只发一次单源 IP 请求；IP 不变时不测速，也不刷新大型镜像目录。
+- 同一代理地址的 HTTP/SOCKS 候选按 `host:port` 合并；只有首选路由全部不可用时才回退到同端口的备用协议，因此双桌面代理配置不会把轮询流量翻倍。
 - 如果环境变量或桌面代理已经给出端点，就跳过本机端口扫描；GNOME 也优先只查询 HTTP 代理。
 - 发生 IP/代理变化后，默认最多比较 8 个候选、每个 2 次采样、每次最多 2 MiB、并发 2；单组理论上限约 32 MiB，可通过配置继续调低。
 - 镜像目录缓存 24 小时；IP 变化只重新测速和切换源，不重复拉取大型官方目录。daemon 带单实例锁，重复启动不会叠加流量。
@@ -111,7 +113,7 @@ curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/latest/downl
 需要固定版本时，将 URL 中的 `latest/download` 换成对应标签，例如：
 
 ```bash
-curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/download/v5.0.1/vpn-geo-install.sh | sudo bash
+curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/download/v5.0.2/vpn-geo-install.sh | sudo bash
 ```
 
 安装脚本本身只是一个下载和执行入口：它会下载当前架构的 Release 压缩包，核对 `.sha256` 校验值，执行一次二进制 `--version` 检查，再安装 `/usr/bin/vpn-geo`、systemd 单元和 tmpfiles 配置。启用系统助手和全局用户服务后，如果当前登录会话可用，会直接重启用户守护进程；否则下次桌面登录自动启动。
