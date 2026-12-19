@@ -1,6 +1,6 @@
 # Maintainer: zhangyucheng1014-dev <zhangyucheng1014-dev@users.noreply.github.com>
 pkgname=vpn-geo
-pkgver=5.0.2
+pkgver=5.0.3
 pkgrel=1
 pkgdesc='Proxy-aware cross-distro mirror accelerator for Linux package managers'
 arch=('x86_64' 'aarch64' 'armv7h')

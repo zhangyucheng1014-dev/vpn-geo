@@ -87,6 +87,32 @@ restart_active_user_service() {
   fi
 }
 
+import_sudo_proxy_env() {
+  local parent="${PPID:-}"
+  local environ entry key value
+  if [ -z "${SUDO_USER:-}" ] || [ -z "$parent" ]; then
+    return 0
+  fi
+  environ="/proc/${parent}/environ"
+  if [ ! -r "$environ" ]; then
+    return 0
+  fi
+  while IFS= read -r -d '' entry; do
+    key="${entry%%=*}"
+    case "$key" in
+      HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy)
+        ;;
+      *)
+        continue
+        ;;
+    esac
+    value="${entry#*=}"
+    if [ -z "${!key:-}" ] && [ -n "$value" ]; then
+      export "${key}=${value}"
+    fi
+  done < "$environ"
+}
+
 main() {
   local destdir_value="${VPN_GEO_DESTDIR:-}"
   local destdir=""
@@ -119,6 +145,8 @@ main() {
     Linux) ;;
     *) die "vpn-geo supports Linux only" ;;
   esac
+
+  import_sudo_proxy_env
 
   machine="$(uname -m)"
   case "$machine" in

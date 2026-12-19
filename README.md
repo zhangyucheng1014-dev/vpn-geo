@@ -113,10 +113,12 @@ curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/latest/downl
 需要固定版本时，将 URL 中的 `latest/download` 换成对应标签，例如：
 
 ```bash
-curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/download/v5.0.2/vpn-geo-install.sh | sudo bash
+curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/download/v5.0.3/vpn-geo-install.sh | sudo bash
 ```
 
 安装脚本本身只是一个下载和执行入口：它会下载当前架构的 Release 压缩包，核对 `.sha256` 校验值，执行一次二进制 `--version` 检查，再安装 `/usr/bin/vpn-geo`、systemd 单元和 tmpfiles 配置。启用系统助手和全局用户服务后，如果当前登录会话可用，会直接重启用户守护进程；否则下次桌面登录自动启动。
+
+如果当前终端配置了 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`，即使通过 `sudo bash` 执行，脚本也会从 `sudo` 调用进程恢复这些代理变量，使 Release 下载同样走当前代理；其他环境变量不会被带入 root 进程。
 
 如果希望先检查脚本内容再运行：
 

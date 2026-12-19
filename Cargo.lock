@@ -1427,7 +1427,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vpn-geo-app"
-version = "5.0.2"
+version = "5.0.3"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -1441,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-geo-cli"
-version = "5.0.2"
+version = "5.0.3"
 dependencies = [
  "clap",
  "log",
@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-geo-domain"
-version = "5.0.2"
+version = "5.0.3"
 dependencies = [
  "serde",
  "thiserror",
@@ -1466,7 +1466,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-geo-infra"
-version = "5.0.2"
+version = "5.0.3"
 dependencies = [
  "async-trait",
  "futures-util",

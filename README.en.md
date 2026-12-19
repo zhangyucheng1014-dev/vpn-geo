@@ -77,8 +77,10 @@ curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/latest/downl
 For a pinned release, replace `latest/download` with the release tag:
 
 ```bash
-curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/download/v5.0.2/vpn-geo-install.sh | sudo bash
+curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/download/v5.0.3/vpn-geo-install.sh | sudo bash
 ```
+
+If the current shell sets `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY`, the installer restores those proxy variables from its invoking `sudo` process before downloading release assets. Other environment variables are not imported.
 
 To inspect the installer before running it:
 
