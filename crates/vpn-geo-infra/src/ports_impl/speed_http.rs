@@ -1,24 +1,25 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
-use tokio::sync::Semaphore;
 use vpn_geo_app::{AppError, AppResult, ports::SpeedGateway};
-use vpn_geo_domain::model::SpeedResult;
+use vpn_geo_domain::{
+    config::Config,
+    model::{BenchmarkResult, MirrorCandidate, ProxyEndpoint},
+};
 
-use super::http_support::client;
+use super::http_support::build_client;
 
 pub struct HttpSpeedGateway;
 
+#[derive(Clone, Copy, Debug)]
 struct Options {
     samples: usize,
     timeout: Duration,
     bytes: u64,
 }
 
+#[derive(Debug)]
 struct Measurement {
     latency_ms: Option<f64>,
     bytes: u64,
@@ -29,65 +30,62 @@ struct Measurement {
 impl SpeedGateway for HttpSpeedGateway {
     async fn measure(
         &self,
-        targets: Vec<(String, String, Option<f64>)>,
-        samples: usize,
-        timeout: Duration,
-        bytes: u64,
-        parallel: usize,
-        direct: bool,
-    ) -> AppResult<Vec<SpeedResult>> {
-        let client = client(timeout, direct)?;
-        let semaphore = Arc::new(Semaphore::new(parallel));
-        let options = Arc::new(Options {
-            samples,
-            timeout,
-            bytes,
-        });
-        let collected = stream::iter(targets)
-            .map(|(label, url, distance_km)| {
+        candidates: &[MirrorCandidate],
+        config: &Config,
+        proxy: Option<&ProxyEndpoint>,
+    ) -> AppResult<Vec<BenchmarkResult>> {
+        let client = build_client(config.benchmark.request_timeout, proxy)?;
+        let options = Options {
+            samples: config.benchmark.samples.max(1),
+            timeout: config.benchmark.request_timeout,
+            bytes: config.benchmark.download_bytes.max(1),
+        };
+        let parallel = config.benchmark.parallel.max(1);
+        let results = stream::iter(candidates.iter().cloned())
+            .map(|candidate| {
                 let client = client.clone();
-                let semaphore = semaphore.clone();
-                let options = options.clone();
                 async move {
-                    let _permit = semaphore
-                        .acquire()
-                        .await
-                        .map_err(|error| AppError::Internal(error.to_string()))?;
-                    let mut result = SpeedResult {
-                        label,
-                        url: url.clone(),
-                        distance_km,
-                        latency_ms: None,
-                        bytes: 0,
-                        mbps: 0.0,
-                        error: None,
+                    let Some(url) = candidate.benchmark_url().map(str::to_owned) else {
+                        return BenchmarkResult {
+                            candidate,
+                            latency_ms: None,
+                            bytes: 0,
+                            mbps: 0.0,
+                            error: Some("candidate has no benchmark URL".to_owned()),
+                        };
                     };
-                    match measure(&client, &url, &options).await {
-                        Ok(value) => {
-                            result.latency_ms = value.latency_ms;
-                            result.bytes = value.bytes;
-                            result.mbps = value.mbps;
-                        }
-                        Err(error) => result.error = Some(error.to_string()),
+                    match measure_one(&client, &url, options).await {
+                        Ok(measurement) => BenchmarkResult {
+                            candidate,
+                            latency_ms: measurement.latency_ms,
+                            bytes: measurement.bytes,
+                            mbps: measurement.mbps,
+                            error: None,
+                        },
+                        Err(error) => BenchmarkResult {
+                            candidate,
+                            latency_ms: None,
+                            bytes: 0,
+                            mbps: 0.0,
+                            error: Some(error.to_string()),
+                        },
                     }
-                    Ok::<_, AppError>(result)
                 }
             })
-            .buffer_unordered(parallel.max(1))
-            .collect::<Vec<AppResult<SpeedResult>>>()
+            .buffer_unordered(parallel)
+            .collect::<Vec<_>>()
             .await;
-        let mut results = collected.into_iter().collect::<AppResult<Vec<_>>>()?;
-        results.sort_by(|left, right| {
-            right
-                .score()
-                .total_cmp(&left.score())
-                .then_with(|| left.label.cmp(&right.label))
-        });
+        let mut results = results;
+        sort_results(&mut results);
         Ok(results)
     }
 }
 
-async fn measure(client: &reqwest::Client, url: &str, options: &Options) -> AppResult<Measurement> {
+async fn measure_one(
+    client: &reqwest::Client,
+    url: &str,
+    options: Options,
+) -> AppResult<Measurement> {
     let mut total_bytes = 0u64;
     let mut total_duration = Duration::ZERO;
     let mut first_latency = None;
@@ -101,10 +99,13 @@ async fn measure(client: &reqwest::Client, url: &str, options: &Options) -> AppR
             .send();
         let mut response = tokio::time::timeout(options.timeout, request)
             .await
-            .map_err(|_| AppError::Timeout("request".into()))?
-            .map_err(|error| AppError::http(format!("request failed: {error}")))?;
+            .map_err(|_| AppError::Timeout("speed request".to_owned()))?
+            .map_err(|error| AppError::http(format!("speed request failed: {error}")))?;
         if !response.status().is_success() {
-            return Err(AppError::http(format!("HTTP status {}", response.status())));
+            return Err(AppError::http(format!(
+                "speed request returned HTTP {}",
+                response.status()
+            )));
         }
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
         if first_latency.is_none() {
@@ -114,13 +115,15 @@ async fn measure(client: &reqwest::Client, url: &str, options: &Options) -> AppR
         while sample_bytes < options.bytes {
             let chunk = tokio::time::timeout(options.timeout, response.chunk())
                 .await
-                .map_err(|_| AppError::Timeout("download".into()))?
-                .map_err(|error| AppError::http(format!("read response: {error}")))?;
-            let Some(chunk) = chunk else { break };
+                .map_err(|_| AppError::Timeout("speed download".to_owned()))?
+                .map_err(|error| AppError::http(format!("speed download failed: {error}")))?;
+            let Some(chunk) = chunk else {
+                break;
+            };
             sample_bytes += (chunk.len() as u64).min(options.bytes - sample_bytes);
         }
         if sample_bytes == 0 {
-            return Err(AppError::http("empty response"));
+            return Err(AppError::http("speed request returned an empty body"));
         }
         total_bytes += sample_bytes;
         total_duration += start.elapsed();
@@ -128,10 +131,104 @@ async fn measure(client: &reqwest::Client, url: &str, options: &Options) -> AppR
     Ok(Measurement {
         latency_ms: first_latency,
         bytes: total_bytes,
-        mbps: if total_duration.is_zero() {
-            0.0
-        } else {
-            total_bytes as f64 * 8.0 / 1_000_000.0 / total_duration.as_secs_f64()
-        },
+        mbps: throughput_mbps(total_bytes, total_duration),
     })
+}
+
+fn throughput_mbps(bytes: u64, duration: Duration) -> f64 {
+    if duration.is_zero() {
+        0.0
+    } else {
+        bytes as f64 * 8.0 / 1_000_000.0 / duration.as_secs_f64()
+    }
+}
+
+fn sort_results(results: &mut [BenchmarkResult]) {
+    results.sort_by(|left, right| {
+        right
+            .score()
+            .total_cmp(&left.score())
+            .then_with(|| left.candidate.name.cmp(&right.candidate.name))
+            .then_with(|| left.candidate.base_url.cmp(&right.candidate.base_url))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vpn_geo_domain::model::Ecosystem;
+
+    fn candidate(name: &str, url: &str) -> MirrorCandidate {
+        MirrorCandidate {
+            ecosystem: Ecosystem::Pacman,
+            target: None,
+            name: name.to_owned(),
+            country_code: "US".to_owned(),
+            region: "north-america".to_owned(),
+            base_url: url.to_owned(),
+            test_url: Some(url.to_owned()),
+            priority: 0,
+            source: "test".to_owned(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn throughput_formula_matches_bits_per_second() {
+        assert_eq!(throughput_mbps(1_000_000, Duration::from_secs(1)), 8.0);
+        assert_eq!(throughput_mbps(100, Duration::ZERO), 0.0);
+    }
+
+    #[test]
+    fn results_sort_by_score_and_keep_failures_last() {
+        let mut results = vec![
+            BenchmarkResult {
+                candidate: candidate("failed", "https://bad.example/"),
+                latency_ms: None,
+                bytes: 0,
+                mbps: 0.0,
+                error: Some("failed".to_owned()),
+            },
+            BenchmarkResult {
+                candidate: candidate("slow", "https://slow.example/"),
+                latency_ms: Some(100.0),
+                bytes: 1000,
+                mbps: 10.0,
+                error: None,
+            },
+            BenchmarkResult {
+                candidate: candidate("fast", "https://fast.example/"),
+                latency_ms: Some(10.0),
+                bytes: 1000,
+                mbps: 50.0,
+                error: None,
+            },
+        ];
+        sort_results(&mut results);
+        assert_eq!(results[0].candidate.name, "fast");
+        assert_eq!(results[1].candidate.name, "slow");
+        assert_eq!(results[2].candidate.name, "failed");
+    }
+
+    #[tokio::test]
+    async fn invalid_url_is_recorded_as_candidate_error_without_network() {
+        let gateway = HttpSpeedGateway;
+        let config = Config {
+            benchmark: vpn_geo_domain::config::BenchmarkConfig {
+                candidate_limit: 1,
+                samples: 1,
+                request_timeout: Duration::from_millis(100),
+                download_bytes: 1024,
+                parallel: 1,
+            },
+            ..Config::default()
+        };
+        let results = gateway
+            .measure(&[candidate("invalid", "not a valid url")], &config, None)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].error.is_some());
+        assert_eq!(results[0].bytes, 0);
+    }
 }

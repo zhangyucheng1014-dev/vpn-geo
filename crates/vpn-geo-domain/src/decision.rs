@@ -1,95 +1,39 @@
-use crate::model::{Location, NetworkStatus, SpeedResult};
+use std::collections::{BTreeMap, HashSet};
 
-pub fn classify_route(
-    vpn_active: bool,
-    system_proxy: bool,
-    active_connections: usize,
-) -> (&'static str, &'static str) {
-    if vpn_active && system_proxy {
-        ("VPN + system proxy", "high")
-    } else if vpn_active {
-        ("VPN", "high")
-    } else if system_proxy {
-        ("System proxy", "medium")
-    } else if active_connections == 0 {
-        (
-            "Unknown (no active NetworkManager connection was observed)",
-            "low",
-        )
-    } else {
-        ("Direct (no VPN or system proxy detected)", "medium")
-    }
-}
+use crate::{
+    catalog,
+    model::{BenchmarkResult, Location, MirrorCandidate},
+};
 
-pub fn network_status(
-    vpn_active: bool,
-    vpn_connections: Vec<String>,
-    active_connections: Vec<String>,
-    default_devices: Vec<String>,
-    proxy_environment: bool,
-    desktop_proxy: bool,
-) -> NetworkStatus {
-    let system_proxy = proxy_environment || desktop_proxy;
-    let (route, confidence) = classify_route(vpn_active, system_proxy, active_connections.len());
-    NetworkStatus {
-        vpn_active,
-        vpn_connections,
-        active_connections,
-        default_devices,
-        system_proxy,
-        proxy_environment,
-        desktop_proxy,
-        route: route.to_owned(),
-        confidence: confidence.to_owned(),
-    }
-}
-
-pub fn nearest_nodes(
-    nodes: &[crate::config::Node],
-    location: &Location,
-    count: usize,
-) -> Vec<(crate::config::Node, f64)> {
-    let mut items: Vec<(crate::config::Node, f64)> = nodes
-        .iter()
-        .filter(|node| node.test_url.is_some() && (node.latitude != 0.0 || node.longitude != 0.0))
-        .map(|node| {
-            (
-                node.clone(),
-                haversine(
-                    location.latitude,
-                    location.longitude,
-                    node.latitude,
-                    node.longitude,
-                ),
-            )
-        })
-        .collect();
-    items.sort_by(|left, right| left.1.total_cmp(&right.1));
-    let mut seen = std::collections::HashSet::new();
-    items
-        .into_iter()
-        .filter(|(node, _)| seen.insert(node.country.clone()))
-        .take(count)
-        .collect()
-}
-
-pub fn best_result(results: &[SpeedResult]) -> Option<&SpeedResult> {
-    results
-        .iter()
-        .filter(|result| result.error.is_none())
-        .max_by(|left, right| left.score().total_cmp(&right.score()))
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CandidateScope {
+    Country,
+    Region,
+    Global,
 }
 
 pub fn geoip_consensus(votes: Vec<Location>, minimum: usize) -> Result<Location, String> {
-    let mut groups: std::collections::BTreeMap<String, Vec<Location>> =
-        std::collections::BTreeMap::new();
+    let Some(location) = geoip_best_effort(votes) else {
+        return Err("no GeoIP source succeeded".to_owned());
+    };
+    if location.agreement < minimum {
+        return Err(format!(
+            "GeoIP consensus is too weak: {} < {minimum}",
+            location.agreement
+        ));
+    }
+    Ok(location)
+}
+
+pub fn geoip_best_effort(votes: Vec<Location>) -> Option<Location> {
+    let mut groups: BTreeMap<String, Vec<Location>> = BTreeMap::new();
     for vote in votes {
         groups
             .entry(vote.country_code.clone())
             .or_default()
             .push(vote);
     }
-    let Some((_, mut group)) =
+    let (_, mut group) =
         groups
             .into_iter()
             .max_by(|(left_country, left), (right_country, right)| {
@@ -97,41 +41,180 @@ pub fn geoip_consensus(votes: Vec<Location>, minimum: usize) -> Result<Location,
                     .cmp(&right.len())
                     .then_with(|| left[0].source.cmp(&right[0].source))
                     .then_with(|| right_country.cmp(left_country))
-            })
-    else {
-        return Err("no GeoIP source succeeded".to_owned());
-    };
+            })?;
     group.sort_by(|left, right| left.source.cmp(&right.source));
     let agreement = group.len();
-    if agreement < minimum {
-        return Err(format!(
-            "GeoIP consensus is too weak: {agreement} < {minimum}"
-        ));
-    }
     let mut best = group.remove(0);
     best.agreement = agreement;
-    Ok(best)
+    Some(best)
 }
 
-fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let delta_lat = (lat2 - lat1).to_radians();
-    let delta_lon = (lon2 - lon1).to_radians();
-    let a = (delta_lat / 2.0).sin().powi(2)
-        + lat1.to_radians().cos() * lat2.to_radians().cos() * (delta_lon / 2.0).sin().powi(2);
-    6371.0 * 2.0 * a.sqrt().atan2((1.0 - a).sqrt())
+pub fn candidate_pool(
+    candidates: &[MirrorCandidate],
+    exit_country: Option<&str>,
+    min_count: usize,
+    limit: usize,
+) -> (Vec<MirrorCandidate>, CandidateScope) {
+    let limit = limit.max(min_count).max(1);
+    let mut enabled: Vec<_> = candidates
+        .iter()
+        .filter(|candidate| candidate.enabled)
+        .cloned()
+        .collect();
+    enabled.sort_by(|left, right| {
+        right
+            .priority
+            .cmp(&left.priority)
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.base_url.cmp(&right.base_url))
+    });
+    let mut seen = HashSet::new();
+    let unique: Vec<_> = enabled
+        .into_iter()
+        .filter(|candidate| seen.insert((candidate.target.clone(), candidate.base_url.clone())))
+        .collect();
+
+    let Some(country) = exit_country
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_uppercase())
+    else {
+        return (
+            unique.into_iter().take(limit).collect(),
+            CandidateScope::Global,
+        );
+    };
+    let region = catalog::region_for_country(&country);
+    let same_country: Vec<_> = unique
+        .iter()
+        .filter(|candidate| candidate.country_code.eq_ignore_ascii_case(&country))
+        .cloned()
+        .collect();
+    let same_region: Vec<_> = unique
+        .iter()
+        .filter(|candidate| {
+            !candidate.country_code.eq_ignore_ascii_case(&country)
+                && region != "global"
+                && candidate.region.eq_ignore_ascii_case(region)
+        })
+        .cloned()
+        .collect();
+    let global: Vec<_> = unique
+        .iter()
+        .filter(|candidate| {
+            !candidate.country_code.eq_ignore_ascii_case(&country)
+                && (region == "global" || !candidate.region.eq_ignore_ascii_case(region))
+        })
+        .cloned()
+        .collect();
+
+    let mut pool = Vec::new();
+    let mut seen_pool = HashSet::new();
+    let mut append = |items: &[MirrorCandidate], target: &mut Vec<MirrorCandidate>| {
+        for item in items {
+            if target.len() >= limit {
+                break;
+            }
+            let identity = (item.target.clone(), item.base_url.clone());
+            if seen_pool.insert(identity) {
+                target.push(item.clone());
+            }
+        }
+    };
+
+    append(&same_country, &mut pool);
+    if pool.len() >= min_count {
+        return (pool, CandidateScope::Country);
+    }
+    append(&same_region, &mut pool);
+    if pool.len() >= min_count {
+        return (pool, CandidateScope::Region);
+    }
+    append(&global, &mut pool);
+    let scope = if pool.iter().all(|item| {
+        item.country_code.eq_ignore_ascii_case(&country)
+            || (region != "global" && item.region.eq_ignore_ascii_case(region))
+    }) {
+        CandidateScope::Region
+    } else {
+        CandidateScope::Global
+    };
+    (pool, scope)
+}
+
+pub fn global_pool(candidates: &[MirrorCandidate], limit: usize) -> Vec<MirrorCandidate> {
+    let mut unique = Vec::new();
+    let mut seen = HashSet::new();
+    let mut enabled: Vec<_> = candidates
+        .iter()
+        .filter(|candidate| candidate.enabled)
+        .cloned()
+        .collect();
+    enabled.sort_by(|left, right| {
+        right
+            .priority
+            .cmp(&left.priority)
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.base_url.cmp(&right.base_url))
+    });
+    for candidate in enabled {
+        let identity = (candidate.target.clone(), candidate.base_url.clone());
+        if seen.insert(identity) {
+            unique.push(candidate);
+            if unique.len() >= limit.max(1) {
+                break;
+            }
+        }
+    }
+    unique
+}
+
+pub fn best_result(results: &[BenchmarkResult]) -> Option<&BenchmarkResult> {
+    results
+        .iter()
+        .filter(|result| result.error.is_none())
+        .max_by(|left, right| left.score().total_cmp(&right.score()))
+}
+
+pub fn rank_results(results: &[BenchmarkResult]) -> Vec<BenchmarkResult> {
+    let mut ranked = results.to_vec();
+    ranked.sort_by(|left, right| {
+        right
+            .score()
+            .total_cmp(&left.score())
+            .then_with(|| left.candidate.name.cmp(&right.candidate.name))
+            .then_with(|| left.candidate.base_url.cmp(&right.candidate.base_url))
+    });
+    ranked
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn candidate(name: &str, country: &str, region: &str, priority: i32) -> MirrorCandidate {
+        MirrorCandidate {
+            ecosystem: crate::model::Ecosystem::Pacman,
+            target: None,
+            name: name.to_owned(),
+            country_code: country.to_owned(),
+            region: region.to_owned(),
+            base_url: format!("https://{name}.example/archlinux"),
+            test_url: Some(format!("https://{name}.example/core.db")),
+            priority,
+            source: "test".to_owned(),
+            enabled: true,
+        }
+    }
+
     fn location(country: &str, source: &str) -> Location {
         Location {
-            country_code: country.into(),
+            country_code: country.to_owned(),
             latitude: 0.0,
             longitude: 0.0,
-            source: source.into(),
+            source: source.to_owned(),
             agreement: 1,
+            ip_hash: Some(source.to_owned()),
         }
     }
 
@@ -150,34 +233,73 @@ mod tests {
     }
 
     #[test]
-    fn route_classification_is_stable() {
-        assert_eq!(classify_route(true, false, 1).0, "VPN");
-        assert_eq!(classify_route(false, true, 1).0, "System proxy");
-        assert_eq!(classify_route(false, false, 0).1, "low");
+    fn best_effort_returns_the_highest_vote_when_consensus_is_weak() {
+        let votes = vec![location("JP", "a"), location("US", "b")];
+        let best = geoip_best_effort(votes).unwrap();
+        assert_eq!(best.agreement, 1);
+        assert!(matches!(best.country_code.as_str(), "JP" | "US"));
     }
 
     #[test]
-    fn best_result_ignores_errors() {
-        let results = vec![
-            SpeedResult {
-                label: "failed".into(),
-                url: "x".into(),
-                distance_km: None,
-                latency_ms: None,
-                bytes: 0,
-                mbps: 999.0,
-                error: Some("bad".into()),
-            },
-            SpeedResult {
-                label: "ok".into(),
-                url: "x".into(),
-                distance_km: None,
-                latency_ms: Some(10.0),
-                bytes: 100,
-                mbps: 10.0,
-                error: None,
-            },
+    fn country_candidates_are_preferred_before_region_and_global() {
+        let candidates = vec![
+            candidate("jp-1", "JP", "asia", 10),
+            candidate("jp-2", "JP", "asia", 9),
+            candidate("jp-3", "JP", "asia", 8),
+            candidate("sg-1", "SG", "asia", 100),
+            candidate("us-1", "US", "north-america", 100),
         ];
-        assert_eq!(best_result(&results).unwrap().label, "ok");
+        let (pool, scope) = candidate_pool(&candidates, Some("JP"), 3, 12);
+        assert_eq!(scope, CandidateScope::Country);
+        assert!(pool.iter().all(|item| item.country_code == "JP"));
+
+        let small = vec![
+            candidate("jp-1", "JP", "asia", 10),
+            candidate("sg-1", "SG", "asia", 100),
+            candidate("us-1", "US", "north-america", 100),
+        ];
+        let (pool, scope) = candidate_pool(&small, Some("JP"), 3, 12);
+        assert_eq!(scope, CandidateScope::Global);
+        assert_eq!(pool.len(), 3);
+        assert_eq!(pool[0].country_code, "JP");
+    }
+
+    #[test]
+    fn failed_results_are_ignored() {
+        let mut failed = BenchmarkResult {
+            candidate: candidate("bad", "US", "north-america", 0),
+            latency_ms: None,
+            bytes: 0,
+            mbps: 999.0,
+            error: Some("bad".to_owned()),
+        };
+        let ok = BenchmarkResult {
+            candidate: candidate("ok", "US", "north-america", 0),
+            latency_ms: Some(10.0),
+            bytes: 100,
+            mbps: 10.0,
+            error: None,
+        };
+        assert_eq!(
+            best_result(&[failed.clone(), ok.clone()])
+                .unwrap()
+                .candidate
+                .name,
+            "ok"
+        );
+        failed.error = None;
+        assert_eq!(best_result(&[failed, ok]).unwrap().candidate.name, "bad");
+    }
+
+    #[test]
+    fn duplicate_urls_are_collapsed_even_when_names_differ() {
+        let first = candidate("built-in", "JP", "asia", 0);
+        let mut second = candidate("dynamic", "JP", "asia", 90);
+        second.base_url = first.base_url.clone();
+        let candidates = vec![first, second];
+        let (pool, _) = candidate_pool(&candidates, Some("JP"), 3, 8);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].name, "dynamic");
+        assert_eq!(global_pool(&candidates, 8).len(), 1);
     }
 }

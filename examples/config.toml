@@ -1,68 +1,59 @@
-# vpn-geo 4.x example configuration. Legacy 1.x/2.x/3.x files remain valid.
-version = 4
-settle_delay = "3s"
-quiet_period = "500ms"
+# vpn-geo 5.x configuration.
+# Every option has an automatic default; this file is optional.
+version = 5
+poll_interval = "30s"
+# 0s disables periodic full re-benchmarks; a public-IP change or manual
+# `vpn-geo scan` triggers a full scan once.
+rebenchmark_interval = "0s"
+stable_samples = 1
+country_min_candidates = 3
+fallback_count = 4
+
+[proxy]
+# Leave empty to auto-detect from environment variables, desktop settings,
+# openSUSE sysconfig and common local proxy ports.
+# url = "http://127.0.0.1:7897"
+scan_loopback = true
+loopback_ports = [7890, 7891, 7897, 1080, 10808, 2080, 20171, 8080]
 
 [geoip]
-# When omitted, three compatible public services are queried concurrently.
-# One legacy `url` key also works; `urls` takes precedence for extra sources.
 urls = [
   "https://ipwho.is/",
   "https://ipapi.co/json/",
-  "https://ip-api.com/json/?fields=status,countryCode,lat,lon,message",
+  "https://ip-api.com/json/?fields=status,countryCode,lat,lon,query,message",
 ]
 timeout = "10s"
 min_agreement = 2
 
 [benchmark]
-candidate_countries = 3
-samples = 3
+candidate_limit = 8
+samples = 2
 request_timeout = "8s"
-download_bytes = 10485760
+download_bytes = 2097152
 parallel = 2
 
-[[nodes]]
-name = "jp-tokyo-1"
-uuid = "REPLACE-WITH-NETWORKMANAGER-PROFILE-UUID"
-country = "JP"
-latitude = 35.6762
-longitude = 139.6503
-test_url = "https://replace-with-your-test-host.example/test-10MiB.bin"
+[managers]
+# Empty means every installed manager is managed automatically.
+enabled = []
+apply_system = true
+apply_user = true
 
-[[nodes]]
-name = "kr-seoul-1"
-uuid = "REPLACE-WITH-NETWORKMANAGER-PROFILE-UUID-2"
-country = "KR"
-latitude = 37.5665
-longitude = 126.9780
-test_url = "https://replace-with-your-test-host.example/test-10MiB.bin"
-
-# Optional. Without [[mirrors]], `mirror` uses the built-in source catalog.
-# Built-in sources cover CN/HK/JP/US/Global and can be filtered with `-r`.
-# `kind` is either "pacman" or "generic"; only pacman sources can be applied.
-[[mirrors]]
-name = "tsinghua"
-kind = "pacman"
-region = "cn"
-url = "https://mirrors.tuna.tsinghua.edu.cn/archlinux/$repo/os/$arch"
-test_url = "https://mirrors.tuna.tsinghua.edu.cn/archlinux/core/os/x86_64/core.db.tar.gz"
-priority = 100
-enabled = true
-
-[[mirrors]]
-name = "ustc"
-kind = "pacman"
-region = "cn"
-url = "https://mirrors.ustc.edu.cn/archlinux/$repo/os/$arch"
-test_url = "https://mirrors.ustc.edu.cn/archlinux/core/os/x86_64/core.db.tar.gz"
-priority = 90
-enabled = true
-
-[[mirrors]]
-name = "aliyun"
-kind = "pacman"
-region = "cn"
-url = "https://mirrors.aliyun.com/archlinux/$repo/os/$arch"
-test_url = "https://mirrors.aliyun.com/archlinux/core/os/x86_64/core.db.tar.gz"
-priority = 80
-enabled = true
+# Optional custom mirrors. Built-in and official dynamic catalogs are always
+# available; entries here have higher priority.
+# [[mirrors]]
+# ecosystem = "pacman"
+# name = "my-arch-mirror"
+# country_code = "CN"
+# base_url = "https://mirror.example/archlinux"
+# test_url = "https://mirror.example/archlinux/core/os/x86_64/core.db.tar.gz"
+# priority = 200
+# enabled = true
+#
+# [[mirrors]]
+# ecosystem = "npm"
+# name = "my-npm-registry"
+# country_code = "SG"
+# base_url = "https://registry.example/"
+# test_url = "https://registry.example/typescript/-/typescript-5.7.2.tgz"
+# priority = 200
+# enabled = true

@@ -1,0 +1,18 @@
+Source: vpn-geo
+Section: admin
+Priority: optional
+Maintainer: zhangyucheng1014-dev <zhangyucheng1014-dev@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13), cargo, rustc (>= 1.85)
+Standards-Version: 4.6.2
+Homepage: https://github.com/zhangyucheng1014-dev/vpn-geo
+Rules-Requires-Root: no
+
+Package: vpn-geo
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, ca-certificates
+Recommends: sudo
+Suggests: npm, pnpm, yarnpkg
+Description: proxy-aware cross-distro mirror accelerator
+ Detects active proxies, identifies the egress country, benchmarks package
+ mirrors, and keeps apt, dnf, zypper, pacman, AUR helpers, npm, pnpm and yarn
+ configured for the fastest healthy source.

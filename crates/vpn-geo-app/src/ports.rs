@@ -1,69 +1,129 @@
-use std::{path::Path, time::Duration};
-
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use vpn_geo_domain::{
     config::Config,
-    model::{Location, Mirror, NetworkStatus, Region, SpeedResult, SyncSummary},
+    model::{
+        ApplyReport, BenchmarkResult, DaemonState, Ecosystem, GeoIpProbe, ManagerStatus,
+        MirrorCandidate, ProxyCandidate, ProxyEndpoint, SelectionResult,
+    },
 };
 
 use crate::AppResult;
 
+#[derive(Clone, Debug, Default)]
+pub struct ScanOptions {
+    pub direct: bool,
+    pub refresh: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ManagerApplyPlan {
+    pub proxied: bool,
+    pub proxy: Option<ProxyEndpoint>,
+    pub managers: Vec<Ecosystem>,
+    pub selections: Vec<SelectionResult>,
+}
+
+impl ManagerApplyPlan {
+    pub fn selection(
+        &self,
+        ecosystem: Ecosystem,
+        target: Option<&str>,
+    ) -> Option<&SelectionResult> {
+        self.selections.iter().find(|selection| {
+            selection.ecosystem == ecosystem && selection.target.as_deref() == target
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.managers.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case")]
+pub enum SystemApplyRequest {
+    Apply { plan: ManagerApplyPlan },
+    Restore,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SystemApplyResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub reports: Vec<ApplyReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 #[async_trait]
-pub trait ConfigSource: Send + Sync {
-    async fn load(&self, path: &Path) -> AppResult<Config>;
+pub trait ProxyDiscoverer: Send + Sync {
+    async fn discover(&self, config: &Config) -> AppResult<Vec<ProxyCandidate>>;
 }
 
 #[async_trait]
 pub trait GeoIpGateway: Send + Sync {
-    async fn votes(&self, config: &Config, direct: bool) -> AppResult<Vec<Location>>;
-}
-
-#[async_trait]
-pub trait NetworkGateway: Send + Sync {
-    async fn status(&self) -> AppResult<NetworkStatus>;
-    async fn vpn_active(&self) -> AppResult<bool>;
-}
-
-#[async_trait]
-pub trait PriorityGateway: Send + Sync {
-    async fn promote_country(&self, config: &Config, country: &str) -> AppResult<bool>;
-    async fn promote_node(&self, config: &Config, name: &str) -> AppResult<bool>;
+    async fn probe(&self, config: &Config, proxy: Option<&ProxyEndpoint>) -> AppResult<GeoIpProbe>;
+    async fn probe_quick(
+        &self,
+        config: &Config,
+        proxy: Option<&ProxyEndpoint>,
+    ) -> AppResult<GeoIpProbe>;
 }
 
 #[async_trait]
 pub trait SpeedGateway: Send + Sync {
     async fn measure(
         &self,
-        targets: Vec<(String, String, Option<f64>)>,
-        samples: usize,
-        timeout: Duration,
-        bytes: u64,
-        parallel: usize,
-        direct: bool,
-    ) -> AppResult<Vec<SpeedResult>>;
+        candidates: &[MirrorCandidate],
+        config: &Config,
+        proxy: Option<&ProxyEndpoint>,
+    ) -> AppResult<Vec<BenchmarkResult>>;
 }
 
 #[async_trait]
-pub trait MirrorGateway: Send + Sync {
-    async fn sync_official(
+pub trait MirrorCatalogGateway: Send + Sync {
+    async fn candidates(
         &self,
-        regions: &[Region],
-        per_region: usize,
-    ) -> AppResult<(Vec<Mirror>, SyncSummary)>;
-    async fn apply(&self, mirror: &Mirror) -> AppResult<String>;
+        ecosystem: Ecosystem,
+        config: &Config,
+        proxy: Option<&ProxyEndpoint>,
+        refresh: bool,
+    ) -> AppResult<Vec<MirrorCandidate>>;
+}
+
+#[async_trait]
+pub trait ManagerGateway: Send + Sync {
+    async fn detect(&self) -> AppResult<Vec<Ecosystem>>;
+    async fn status(&self) -> AppResult<Vec<ManagerStatus>>;
+    async fn apply(&self, plan: &ManagerApplyPlan) -> AppResult<Vec<ApplyReport>>;
+    async fn restore(&self) -> AppResult<Vec<ApplyReport>>;
+}
+
+#[async_trait]
+pub trait SystemApplyGateway: Send + Sync {
+    async fn apply(&self, plan: &ManagerApplyPlan) -> AppResult<Vec<ApplyReport>>;
+    async fn restore(&self) -> AppResult<Vec<ApplyReport>>;
+    async fn available(&self) -> bool;
 }
 
 #[async_trait]
 pub trait StateStore: Send + Sync {
+    async fn load(&self) -> AppResult<DaemonState>;
+    async fn save(&self, state: &DaemonState) -> AppResult<()>;
     async fn lock(&self) -> AppResult<bool>;
-    async fn load_country(&self) -> AppResult<Option<String>>;
-    async fn save_country(&self, country: &str) -> AppResult<()>;
     async fn unlock(&self);
+    async fn lock_daemon(&self) -> AppResult<bool>;
+    async fn unlock_daemon(&self);
 }
 
-#[async_trait]
-pub trait VpnEventStream: Send + Sync {
-    async fn initial_vpn_active(&mut self) -> AppResult<bool>;
-    async fn wait_event(&mut self) -> AppResult<()>;
-    async fn current_vpn_active(&mut self) -> AppResult<bool>;
+pub trait AppPorts: Send + Sync {
+    fn proxy_discovery(&self) -> &dyn ProxyDiscoverer;
+    fn geoip(&self) -> &dyn GeoIpGateway;
+    fn speed(&self) -> &dyn SpeedGateway;
+    fn catalog(&self) -> &dyn MirrorCatalogGateway;
+    fn user_managers(&self) -> &dyn ManagerGateway;
+    fn system_managers(&self) -> &dyn ManagerGateway;
+    fn system_apply(&self) -> &dyn SystemApplyGateway;
+    fn state(&self) -> &dyn StateStore;
 }

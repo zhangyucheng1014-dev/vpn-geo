@@ -1,60 +1,67 @@
-use std::time::{Duration, Instant};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum VpnState {
-    Disconnected,
-    Connected,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Transition {
-    None,
-    StartDisconnectJob,
-    CancelDisconnectJob,
-}
+use crate::model::ObservationKey;
 
 #[derive(Clone, Debug)]
-pub struct DisconnectPolicy {
-    pub settle_delay: Duration,
-    pub quiet_period: Duration,
-    pub quiet_deadline: Duration,
-    pub max_wait: Duration,
+pub struct ObservationDebouncer {
+    required: usize,
+    stable: Option<ObservationKey>,
+    pending: Option<ObservationKey>,
+    pending_count: usize,
 }
 
-impl Default for DisconnectPolicy {
-    fn default() -> Self {
+impl ObservationDebouncer {
+    pub fn new(required: usize) -> Self {
         Self {
-            settle_delay: Duration::from_secs(3),
-            quiet_period: Duration::from_millis(500),
-            quiet_deadline: Duration::from_secs(10),
-            max_wait: Duration::from_millis(100),
-        }
-    }
-}
-
-impl DisconnectPolicy {
-    pub fn transition(&self, previous: VpnState, current: VpnState) -> Transition {
-        match (previous, current) {
-            (VpnState::Connected, VpnState::Disconnected) => Transition::StartDisconnectJob,
-            (VpnState::Disconnected, VpnState::Connected) => Transition::CancelDisconnectJob,
-            _ => Transition::None,
+            required: required.max(1),
+            stable: None,
+            pending: None,
+            pending_count: 0,
         }
     }
 
-    pub fn quiet_wait(
-        &self,
-        last_signal: Instant,
-        now: Instant,
-        started: Instant,
-    ) -> Option<Duration> {
-        if now.duration_since(started) >= self.quiet_deadline {
+    pub fn seed(&mut self, observation: ObservationKey) {
+        self.stable = Some(observation);
+        self.pending = None;
+        self.pending_count = 0;
+    }
+
+    pub fn stable(&self) -> Option<&ObservationKey> {
+        self.stable.as_ref()
+    }
+
+    pub fn observe(&mut self, observation: ObservationKey) -> Option<ObservationKey> {
+        if self.stable.as_ref() == Some(&observation) {
+            self.pending = None;
+            self.pending_count = 0;
             return None;
         }
-        let quiet_for = now.saturating_duration_since(last_signal);
-        if quiet_for >= self.quiet_period {
-            return Some(Duration::ZERO);
+        if self.pending.as_ref() == Some(&observation) {
+            self.pending_count += 1;
+        } else {
+            self.pending = Some(observation.clone());
+            self.pending_count = 1;
         }
-        Some((self.quiet_period - quiet_for).min(self.max_wait))
+        if self.pending_count >= self.required {
+            self.stable = Some(observation.clone());
+            self.pending = None;
+            self.pending_count = 0;
+            Some(observation)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn should_rebenchmark(
+    last_benchmark_at: Option<u64>,
+    now: u64,
+    interval: std::time::Duration,
+) -> bool {
+    if interval.is_zero() {
+        return false;
+    }
+    match last_benchmark_at {
+        None => true,
+        Some(last) => now.saturating_sub(last) >= interval.as_secs(),
     }
 }
 
@@ -62,35 +69,47 @@ impl DisconnectPolicy {
 mod tests {
     use super::*;
 
+    fn observation(country: &str) -> ObservationKey {
+        ObservationKey {
+            proxied: true,
+            proxy: Some("http://127.0.0.1:7897".to_owned()),
+            country_code: Some(country.to_owned()),
+            fingerprint: Some(country.to_owned()),
+        }
+    }
+
     #[test]
-    fn only_disconnect_edge_starts_job() {
-        let policy = DisconnectPolicy::default();
+    fn debouncer_requires_consecutive_matching_observations() {
+        let mut debouncer = ObservationDebouncer::new(2);
+        debouncer.seed(observation("JP"));
+        assert!(debouncer.observe(observation("US")).is_none());
         assert_eq!(
-            policy.transition(VpnState::Connected, VpnState::Disconnected),
-            Transition::StartDisconnectJob
-        );
-        assert_eq!(
-            policy.transition(VpnState::Disconnected, VpnState::Connected),
-            Transition::CancelDisconnectJob
-        );
-        assert_eq!(
-            policy.transition(VpnState::Disconnected, VpnState::Disconnected),
-            Transition::None
+            debouncer
+                .observe(observation("US"))
+                .unwrap()
+                .country_code
+                .as_deref(),
+            Some("US")
         );
     }
 
     #[test]
-    fn quiet_wait_respects_deadline() {
-        let policy = DisconnectPolicy::default();
-        let started = Instant::now();
-        let last_signal = started;
-        assert_eq!(
-            policy.quiet_wait(last_signal, started, started),
-            Some(Duration::from_millis(100))
-        );
-        assert_eq!(
-            policy.quiet_wait(last_signal, started + Duration::from_secs(11), started),
-            None
-        );
+    fn rebenchmark_is_due_on_first_run_or_interval() {
+        assert!(should_rebenchmark(
+            None,
+            100,
+            std::time::Duration::from_secs(60)
+        ));
+        assert!(!should_rebenchmark(
+            Some(100),
+            159,
+            std::time::Duration::from_secs(60)
+        ));
+        assert!(should_rebenchmark(
+            Some(100),
+            160,
+            std::time::Duration::from_secs(60)
+        ));
+        assert!(!should_rebenchmark(None, 100, std::time::Duration::ZERO));
     }
 }

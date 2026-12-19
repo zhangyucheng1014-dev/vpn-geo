@@ -11,6 +11,10 @@ repository.workspace = true
 async-trait.workspace = true
 futures-util.workspace = true
 log.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 vpn-geo-domain.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

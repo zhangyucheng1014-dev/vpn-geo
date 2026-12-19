@@ -1,95 +1,153 @@
-# vpn-geo 4.0：四层六边形架构全量重写
+# vpn-geo 5.0：代理感知的跨发行版镜像加速器
 
 [![CI](https://github.com/zhangyucheng1014-dev/vpn-geo/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zhangyucheng1014-dev/vpn-geo/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/zhangyucheng1014-dev/vpn-geo?display_name=tag)](https://github.com/zhangyucheng1014-dev/vpn-geo/releases) [![License](https://img.shields.io/github/license/zhangyucheng1014-dev/vpn-geo)](LICENSE) [![Rust](https://img.shields.io/badge/Rust-1.85%2B-dea584?logo=rust&logoColor=white)](Cargo.toml)
 
 **中文** | [English](README.en.md)
 
-`vpn-geo` 已再次全量重写为四层 Cargo workspace：`domain` 是零 I/O 的纯规则层，`app` 是用例与端口，`infra` 是外部适配器，`cli` 只负责解析参数和渲染输出。所有系统交互都通过 `async_trait` 端口注入，业务逻辑可独立测试，并且保留了 1.x/2.x/3.x 配置与命令兼容性。
+`vpn-geo` 用来解决 Linux 上“代理已经开了，但包管理器下载仍然很慢”的问题。
 
-原有能力全部保留：事件驱动 NetworkManager VPN 断开处理、稳定路由等待、多 GeoIP 源共识、国家节点优先级、状态锁、区域镜像目录、官方源动态同步、镜像评分、pacman 安全切换、VPN/代理/直连诊断与 JSON 输出。守护进程不会主动连接、断开或切换 VPN；除 `mirror apply`/`mirror best --yes` 的 mirrorlist 写入外，只修改配置中明确列出的 UUID 的 `connection.autoconnect-priority`。
+它会自动发现当前代理，通过代理识别出口国家，在出口国家优先的候选源中测速，选择延迟和下载吞吐综合最快的镜像，并把对应包管理器和代理配置一起改好。代理关闭或不可用时，会自动切回直连，重新检测位置并测速选源。
 
-## 四层架构
+5.0 是完全重写版本：移除了旧版的 NetworkManager VPN 自动连接优先级功能，核心转向代理发现、出口国家识别、全生态镜像测速与自动配置。
 
-- `crates/vpn-geo-domain`：配置解析、目录数据、GeoIP 共识、测速评分、网络状态判定和断开状态机；不依赖 Tokio、D-Bus 或 HTTP。
-- `crates/vpn-geo-app`：`ConfigSource`、`GeoIpGateway`、`NetworkGateway`、`PriorityGateway`、`SpeedGateway`、`MirrorGateway`、`StateStore`、`VpnEventStream` 端口，以及 `speed`、`route`、`doctor`、`mirror`、守护调度用例。
-- `crates/vpn-geo-infra`：reqwest/rustls、zbus D-Bus、nmcli、flock 状态文件、官方镜像状态、pacman mirrorlist、配置仓库等适配器。
-- `crates/vpn-geo-cli`：clap 命令树、表格/JSON 输出、日志和退出码。
+## 支持范围
 
-这种拆法把「做什么」与「怎么做」分开：替换 HTTP 库、D-Bus 实现或 CLI 不需要改领域规则；替换守护策略也不必碰 NetworkManager 适配器。
+- Arch Linux：`pacman`、`yay`、`paru`
+- Debian / Ubuntu：`apt`
+- Fedora / RHEL：`dnf`
+- openSUSE：`zypper`
+- Node.js：`npm`、`pnpm`、`yarn`（v1 与 Berry）
+
+程序启动时会自动识别发行版和实际安装的包管理器，只管理存在的组件。`yay/paru` 的官方仓库下载使用 pacman 镜像；AUR 本身没有可切换的 mirrorlist，因此只管理代理与 pacman 镜像。
+
+## 工作方式
+
+1. 代理发现顺序：显式配置 → 代理环境变量 → GNOME/KDE/openSUSE 系统代理 → 常见本机回环端口（`7890/7891/7897/1080/10808/2080/20171/8080`）。
+2. 每个代理候选都会通过真实 GeoIP 请求验证；支持 HTTP、HTTPS 和 SOCKS5，不依赖 Clash/Mihomo 控制接口。
+3. 每 30 秒只做一次单源轻量 IP 检查；IP、出口国家、代理开关或代理地址不变时不做任何测速。发生变化时完整检测一次、测速一次并应用结果。默认不设定时重测；如需周期校准可设置 `rebenchmark_interval`。
+4. 选源规则是“国家优先，再测速”：先测出口国家的源；同国候选少于 3 个或全部失败时扩展到同地区，再扩展到全球。按 `吞吐量 / ln(1 + 延迟)` 排序，保留前 5 个可用源作为回退。
+5. 代理开启时，为已管理下载工具写入代理配置；代理关闭或不可用时，恢复直连配置并用直连重新测速。
+6. 所有变更自动完成，不需要交互确认；结果写入 systemd journal、状态文件和 `vpn-geo logs`。
+
+### 性能与流量
+
+- 后台稳态每 30 秒只发一次单源 IP 请求；IP 不变时不测速，也不刷新大型镜像目录。
+- 如果环境变量或桌面代理已经给出端点，就跳过本机端口扫描；GNOME 也优先只查询 HTTP 代理。
+- 发生 IP/代理变化后，默认最多比较 8 个候选、每个 2 次采样、每次最多 2 MiB、并发 2；单组理论上限约 32 MiB，可通过配置继续调低。
+- 镜像目录缓存 24 小时；IP 变化只重新测速和切换源，不重复拉取大型官方目录。daemon 带单实例锁，重复启动不会叠加流量。
+- 代理探测单次默认最多等 5 秒，假死代理会较快回退直连；如果代理出口 IP 高频旋转，可把 `stable_samples` 设为 `2`，只接受连续两次一致的 IP。
+- daemon 使用较低 CPU/IO 优先级、内存上限和重启次数限制；配置错误不会无限重启。
 
 ## 命令
 
 ```bash
-vpn-geo                              # 后台事件监听；daemon 为显式别名
-vpn-geo check [--json]               # 校验配置并显示架构/版本摘要
-vpn-geo status [--json] [--no-dbus]  # VPN / 系统代理 / 设备 / 线路状态
-vpn-geo sources [--json]             # GeoIP 源、超时和最小共识数
-vpn-geo doctor [--json] [--skip-network]
-vpn-geo speed [apply] [--direct] [--json]
-vpn-geo route [compare] [--direct] [--json]
-vpn-geo mirror list [-r cn|hk|jp|us|global] [--json]
-vpn-geo mirror speed [-r jp] [--direct] [--json]
-vpn-geo mirror sync --regions cn,hk,jp,us --per-region 6 [--json] [--output FILE]
-vpn-geo mirror best [-r cn] [--yes] [--json]
-sudo vpn-geo mirror apply cn-tsinghua --yes
+vpn-geo status [--json] [--direct]       # 当前代理、出口国家、管理器状态、上次选择
+vpn-geo scan [--json] [--direct]         # 立即检测、测速并应用
+vpn-geo daemon                           # 后台监听代理/出口变化
+vpn-geo mirrors list [--ecosystem npm]   # 查看内置、缓存和自定义源
+vpn-geo mirrors refresh [--direct]       # 刷新官方动态镜像目录
+vpn-geo doctor [--json]                  # 检查代理、出口、管理器与系统助手
+vpn-geo logs [-n 100]                    # 查看 systemd 日志
+vpn-geo restore --yes                    # 恢复首次接管前的配置
 ```
 
-`mirror sync` 从 [Arch Linux 官方镜像状态](https://archlinux.org/mirrors/status/json/) 按 score/delay/completion 筛选 active HTTPS 源，并可以导出 `[[mirrors]]` TOML。`mirror best` 按吞吐/延迟综合评分选优；加 `--yes` 才写入 pacman mirrorlist。所有测速与诊断命令默认只读。
-
-## 内置镜像目录
-
-内置 29 个 Arch Linux HTTPS 源：中国大陆 8、香港 3、日本 7、美国 10、全球 1。目录在 `crates/vpn-geo-domain/src/catalog.rs` 中以数据行维护，可按地区筛选或用 `[[mirrors]]` 完全覆盖。
+不带子命令时默认显示 `status`。全局参数支持 `-c/--config PATH` 与 `-v/--verbose`。
 
 ## 配置
 
-1.x/2.x/3.x 配置可直接读取；推荐 4.x 显式指定 `version = 4`：
+无需配置文件即可运行，默认全部自动。完整示例见 [examples/config.toml](examples/config.toml)。
+
+配置读取顺序：`--config` 指定文件；否则合并 `/etc/vpn-geo/config.toml` 与 `~/.config/vpn-geo/config.toml`，用户配置覆盖系统配置。
+
+常用字段：
 
 ```toml
-version = 4
-settle_delay = "3s"
-quiet_period = "500ms"
+version = 5
+poll_interval = "30s"
+rebenchmark_interval = "0s"  # 0s 表示不周期重测
+stable_samples = 1
 
-[geoip]
-urls = ["https://ipwho.is/", "https://ipapi.co/json/", "https://ip-api.com/json/?fields=status,countryCode,lat,lon,message"]
-timeout = "10s"
-min_agreement = 2
+[proxy]
+# 留空自动发现；需要固定代理时可写：
+# url = "http://127.0.0.1:7897"
+scan_loopback = true
+loopback_ports = [7890, 7891, 7897, 1080, 10808, 2080, 20171, 8080]
 
 [benchmark]
-candidate_countries = 3
-samples = 3
+candidate_limit = 8
+samples = 2
 request_timeout = "8s"
-download_bytes = 10485760
+download_bytes = 2097152
 parallel = 2
 
-[[nodes]]
-name = "jp-tokyo-1"
-uuid = "REPLACE-WITH-NETWORKMANAGER-PROFILE-UUID"
-country = "JP"
-latitude = 35.6762
-longitude = 139.6503
-test_url = "https://replace-with-your-test-host.example/test-10MiB.bin"
-
-[[mirrors]]
-name = "my-mirror"
-kind = "pacman"
-region = "cn"
-url = "https://example.test/archlinux/$repo/os/$arch"
-test_url = "https://example.test/archlinux/core/os/x86_64/core.db.tar.gz"
-priority = 100
-enabled = true
+[managers]
+enabled = []          # 留空表示管理全部已安装管理器
+apply_system = true
+apply_user = true
 ```
 
-`min_agreement` 是 GeoIP 多源最低共识票数。状态文件只保存上次成功国家，不保存公网 IP。
+自定义源通过 `[[mirrors]]` 添加，可指定 `ecosystem`、`target`、`name`、`country_code`、`base_url`、`test_url`、`priority` 与 `enabled`。旧版 1.x–4.x 配置中的 `[[mirrors]]` 可导入，旧 VPN `[[nodes]]` 会被忽略。
+
+## 镜像目录
+
+不再硬编码少量固定源：
+
+- Arch：从 [官方镜像状态](https://archlinux.org/mirrors/status/json/) 动态获取全部活跃 HTTPS 源；实测可得到 400+ 个源、覆盖 60+ 个国家。
+- Fedora：从现有 repo 的 MirrorManager metalink/mirrorlist 解析 HTTPS 镜像及国家信息。
+- Debian / Ubuntu：内置跨区域源，并可从 Ubuntu/Debian 官方镜像列表刷新。
+- openSUSE：从现有 repo 的 MirrorCache mirrorlist 解析镜像和国家。
+- npm / pnpm / yarn：内置官方 npmjs、yarnpkg 及 npmmirror、腾讯、华为等区域 registry，可自定义扩展。
+
+## 安装
+
+### Arch Linux
+
+```bash
+makepkg -si
+```
+
+`PKGBUILD` 会安装：
+
+- `/usr/bin/vpn-geo`
+- `/usr/lib/systemd/system/vpn-geo-helper.service`（受限 root 系统助手）
+- `/usr/lib/systemd/user/vpn-geo.service`（用户级检测/测速守护）
+- `/usr/lib/tmpfiles.d/vpn-geo.conf`
+
+安装脚本会自动启用系统助手；用户级服务通过 `/etc/systemd/user/default.target.wants` 全局启用。安装完成后运行时不请求 sudo/polkit。
+
+安装后系统助手随开机启动，用户级守护会随桌面登录自动启动并常驻后台，不弹窗、不需要终端保持打开。当前会话如需立即启动可执行：
+
+```bash
+systemctl --user daemon-reload
+systemctl --user start vpn-geo.service
+```
+
+### 其他发行版
+
+仓库提供 `packaging/debian/` 与 `packaging/rpm/vpn-geo.spec` 打包模板。也可以从源码构建：
+
+```bash
+cargo build --locked --workspace --release
+sudo install -Dm755 target/release/vpn-geo /usr/bin/vpn-geo
+```
+
+无人值守运行需要按发行版安装并启用 `packaging/vpn-geo-helper.service` 和 `packaging/vpn-geo.service`。
+
+## 安全与恢复
+
+- 系统助手只接受固定 JSON 协议，通过 root:wheel/sudo 权限的 Unix socket 通信；运行时代理文件权限为 `0640`（无可用组时为 `0600`）。
+- 所有系统与用户配置修改都通过临时文件原子替换，首次接管前保存备份和 manifest；`vpn-geo restore --yes` 可完整恢复。
+- 只修改官方仓库配置，不触碰第三方仓库；apt 的 security 仓库和 `ubuntu-ports` 会跳过。
+- 状态文件只保存出口国家和出口 IP 的 SHA-256 前 16 位，不保存公网 IP 原文；日志中的代理凭据会脱敏。
+- 镜像同步与测速默认只读；只有 `scan`、`daemon`、`mirrors refresh` 会更新缓存，`scan/daemon` 才会写配置。
 
 ## 构建与验证
 
 ```bash
-cargo fmt --check
+cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --all-targets
 cargo build --locked --workspace --release
 ```
 
-Arch Linux 可使用 `PKGBUILD`：`makepkg -si`，随后 `systemctl --user enable --now vpn-geo.service`。
-
-项目使用 [MIT License](LICENSE)。
+完整变更说明见 [CHANGELOG.md](CHANGELOG.md)；项目使用 [MIT License](LICENSE)。

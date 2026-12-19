@@ -1,17 +1,30 @@
-use async_trait::async_trait;
-use serde::Deserialize;
-use vpn_geo_app::{AppError, AppResult, ports::GeoIpGateway};
-use vpn_geo_domain::{
-    config::{Config, valid_country},
-    model::Location,
+use std::{
+    fmt::Write as _,
+    time::{Duration, Instant},
 };
 
-use super::http_support::client;
+use async_trait::async_trait;
+use futures_util::future::join_all;
+use log::debug;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use vpn_geo_app::{AppError, AppResult, ports::GeoIpGateway};
+use vpn_geo_domain::{
+    config::Config,
+    decision::{geoip_best_effort, geoip_consensus},
+    model::{GeoIpProbe, Location, ProxyEndpoint},
+};
+
+use super::http_support::build_client;
 
 pub struct HttpGeoIpGateway;
 
 #[derive(Debug, Deserialize)]
 struct GenericResponse {
+    #[serde(default)]
+    ip: Option<String>,
+    #[serde(default)]
+    query: Option<String>,
     #[serde(default)]
     success: Option<bool>,
     #[serde(default)]
@@ -34,46 +47,117 @@ struct GenericResponse {
 
 #[async_trait]
 impl GeoIpGateway for HttpGeoIpGateway {
-    async fn votes(&self, config: &Config, direct: bool) -> AppResult<Vec<Location>> {
-        let client = client(config.geoip.timeout, direct)?;
+    async fn probe(&self, config: &Config, proxy: Option<&ProxyEndpoint>) -> AppResult<GeoIpProbe> {
+        let started = Instant::now();
+        let timeout = probe_timeout(config, proxy);
+        let client = build_client(timeout, proxy)?;
         let requests = config.geoip.urls.iter().cloned().map(|url| {
             let client = client.clone();
-            async move { fetch_one(client, url, config.geoip.timeout).await.ok() }
+            async move { fetch_one(&client, &url, timeout).await }
         });
-        Ok(futures_util::future::join_all(requests)
-            .await
-            .into_iter()
-            .flatten()
-            .collect())
+        let mut votes = Vec::new();
+        let mut last_error = None;
+        for outcome in join_all(requests).await {
+            match outcome {
+                Ok(location) => votes.push(location),
+                Err(error) => {
+                    debug!("GeoIP source failed: {error}");
+                    last_error = Some(error);
+                }
+            }
+        }
+        if votes.is_empty() {
+            return Err(last_error.unwrap_or_else(|| AppError::http("no GeoIP source succeeded")));
+        }
+        let fallback_hash = votes.iter().find_map(|location| location.ip_hash.clone());
+        let mut location = match geoip_consensus(votes.clone(), config.geoip.min_agreement) {
+            Ok(location) => location,
+            Err(error) => {
+                let fallback =
+                    geoip_best_effort(votes).ok_or_else(|| AppError::http(error.clone()))?;
+                log::warn!(
+                    "{error}; using best-effort {} vote from {}",
+                    fallback.country_code,
+                    fallback.source
+                );
+                fallback
+            }
+        };
+        if location.ip_hash.is_none() {
+            location.ip_hash = fallback_hash;
+        }
+        Ok(GeoIpProbe {
+            location,
+            latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    async fn probe_quick(
+        &self,
+        config: &Config,
+        proxy: Option<&ProxyEndpoint>,
+    ) -> AppResult<GeoIpProbe> {
+        let timeout = probe_timeout(config, proxy);
+        let client = build_client(timeout, proxy)?;
+        let mut last_error = None;
+        for url in &config.geoip.urls {
+            let started = Instant::now();
+            match fetch_one(&client, url, timeout).await {
+                Ok(location) => {
+                    return Ok(GeoIpProbe {
+                        location,
+                        latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    });
+                }
+                Err(error) => {
+                    debug!("quick GeoIP source {url} failed: {error}");
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| AppError::http("no GeoIP source succeeded")))
     }
 }
 
-async fn fetch_one(
-    client: reqwest::Client,
-    url: String,
-    timeout: std::time::Duration,
-) -> AppResult<Location> {
+fn probe_timeout(config: &Config, proxy: Option<&ProxyEndpoint>) -> Duration {
+    if proxy.is_some() {
+        config.geoip.timeout.min(Duration::from_secs(5))
+    } else {
+        config.geoip.timeout
+    }
+}
+
+async fn fetch_one(client: &reqwest::Client, url: &str, timeout: Duration) -> AppResult<Location> {
     let response = client
-        .get(&url)
+        .get(url)
         .timeout(timeout)
         .send()
         .await
-        .map_err(|error| AppError::http(format!("request failed: {error}")))?;
+        .map_err(|error| AppError::http(format!("request {url} failed: {error}")))?;
     if !response.status().is_success() {
-        return Err(AppError::http(format!("HTTP status {}", response.status())));
+        return Err(AppError::http(format!(
+            "request {url} returned HTTP {}",
+            response.status()
+        )));
     }
     let bytes = response
         .bytes()
         .await
-        .map_err(|error| AppError::http(format!("read response: {error}")))?;
+        .map_err(|error| AppError::http(format!("read response from {url}: {error}")))?;
     if bytes.len() > 1024 * 1024 {
-        return Err(AppError::http("response is unexpectedly large"));
+        return Err(AppError::http(format!(
+            "response from {url} is unexpectedly large"
+        )));
     }
-    let parsed: GenericResponse = serde_json::from_slice(&bytes)
-        .map_err(|error| AppError::http(format!("decode JSON response: {error}")))?;
+    parse_response(url, &bytes)
+}
+
+fn parse_response(url: &str, bytes: &[u8]) -> AppResult<Location> {
+    let parsed: GenericResponse = serde_json::from_slice(bytes)
+        .map_err(|error| AppError::http(format!("decode JSON response from {url}: {error}")))?;
     if parsed.success == Some(false) || parsed.status.as_deref() == Some("fail") {
         return Err(AppError::http(format!(
-            "API reported failure: {}",
+            "GeoIP API {url} reported failure: {}",
             parsed.message.unwrap_or_default()
         )));
     }
@@ -83,9 +167,9 @@ async fn fetch_one(
         .unwrap_or_default()
         .trim()
         .to_ascii_uppercase();
-    if !valid_country(&country) {
+    if !valid_country_code(&country) {
         return Err(AppError::http(format!(
-            "API returned invalid country code {country:?}"
+            "GeoIP API {url} returned invalid country code {country:?}"
         )));
     }
     let latitude = parsed.latitude.or(parsed.lat).unwrap_or(0.0);
@@ -95,13 +179,128 @@ async fn fetch_one(
         || !longitude.is_finite()
         || !(-180.0..=180.0).contains(&longitude)
     {
-        return Err(AppError::http("API returned invalid coordinates"));
+        return Err(AppError::http(format!(
+            "GeoIP API {url} returned invalid coordinates"
+        )));
     }
+    let ip = parsed
+        .ip
+        .or(parsed.query)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
     Ok(Location {
         country_code: country,
         latitude,
         longitude,
-        source: url,
+        source: url.to_owned(),
         agreement: 1,
+        ip_hash: ip.as_deref().and_then(hash_ip),
     })
+}
+
+fn valid_country_code(country: &str) -> bool {
+    country.len() == 2 && country.bytes().all(|byte| byte.is_ascii_uppercase())
+}
+
+fn hash_ip(ip: &str) -> Option<String> {
+    let ip = ip.trim();
+    if ip.is_empty() {
+        return None;
+    }
+    let digest = Sha256::digest(ip.as_bytes());
+    let mut output = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    Some(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ipwho_is_and_hashes_exit_ip() {
+        let body = br#"{
+            "ip": "203.0.113.7",
+            "success": true,
+            "country_code": "JP",
+            "latitude": 35.6762,
+            "longitude": 139.6503
+        }"#;
+        let location = parse_response("https://ipwho.is/", body).unwrap();
+        assert_eq!(location.country_code, "JP");
+        assert_eq!(location.latitude, 35.6762);
+        assert_eq!(location.ip_hash.as_deref(), Some("fec52565aa0cf18f"));
+    }
+
+    #[test]
+    fn parses_ip_api_and_ipapi_co_shapes() {
+        let ip_api = br#"{
+            "status": "success",
+            "countryCode": "US",
+            "lat": 37.751,
+            "lon": -97.822,
+            "query": "198.51.100.9"
+        }"#;
+        let location = parse_response("https://ip-api.com/json/", ip_api).unwrap();
+        assert_eq!(location.country_code, "US");
+        assert_eq!(location.longitude, -97.822);
+        assert!(location.ip_hash.is_some());
+
+        let ipapi = br#"{
+            "ip": "192.0.2.8",
+            "country_code": "DE",
+            "latitude": 51.1,
+            "longitude": 10.4
+        }"#;
+        let location = parse_response("https://ipapi.co/json/", ipapi).unwrap();
+        assert_eq!(location.country_code, "DE");
+        assert_eq!(location.ip_hash.unwrap().len(), 16);
+    }
+
+    #[test]
+    fn rejects_failed_or_invalid_responses() {
+        assert!(
+            parse_response(
+                "https://example.test/",
+                br#"{"status":"fail","message":"reserved range"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_response(
+                "https://example.test/",
+                br#"{"country_code":"JPN","latitude":0,"longitude":0}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_response(
+                "https://example.test/",
+                br#"{"country_code":"JP","latitude":95,"longitude":0}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn hash_is_stable_and_does_not_expose_input() {
+        let first = hash_ip("203.0.113.7").unwrap();
+        let second = hash_ip("203.0.113.7").unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 16);
+        assert!(!first.contains("203.0.113.7"));
+        assert!(hash_ip("   ").is_none());
+    }
+
+    #[test]
+    fn proxy_probe_timeout_is_capped_at_five_seconds() {
+        let mut config = Config::default();
+        let proxy = ProxyEndpoint::parse("http://127.0.0.1:7897").unwrap();
+        assert_eq!(probe_timeout(&config, None), Duration::from_secs(10));
+        assert_eq!(probe_timeout(&config, Some(&proxy)), Duration::from_secs(5));
+        config.geoip.timeout = Duration::from_secs(2);
+        assert_eq!(probe_timeout(&config, Some(&proxy)), Duration::from_secs(2));
+    }
 }

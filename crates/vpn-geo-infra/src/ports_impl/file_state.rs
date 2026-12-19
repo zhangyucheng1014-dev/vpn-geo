@@ -1,57 +1,57 @@
 use std::{
-    env, fs,
-    io::{self, Write},
+    fs, io,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Mutex,
 };
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 use vpn_geo_app::{AppError, AppResult, ports::StateStore};
-use vpn_geo_domain::{APP_NAME, config::valid_country};
+use vpn_geo_domain::model::DaemonState;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-struct State {
-    #[serde(default)]
-    schema_version: u32,
-    #[serde(default)]
-    last_country: String,
-}
+use super::{backup::atomic_write, layout::SystemLayout};
 
 pub struct FileStateStore {
-    dir: PathBuf,
+    layout: SystemLayout,
     lock: Mutex<Option<fs::File>>,
+    daemon_lock: Mutex<Option<fs::File>>,
 }
 
-impl Default for FileStateStore {
-    fn default() -> Self {
-        let dir = if let Some(base) = env::var_os("XDG_STATE_HOME") {
-            PathBuf::from(base).join(APP_NAME)
-        } else if let Some(home) = env::var_os("HOME") {
-            PathBuf::from(home).join(".local/state").join(APP_NAME)
-        } else {
-            PathBuf::from(".state").join(APP_NAME)
-        };
+impl FileStateStore {
+    pub fn new(layout: SystemLayout) -> Self {
         Self {
-            dir,
+            layout,
             lock: Mutex::new(None),
+            daemon_lock: Mutex::new(None),
         }
     }
-}
 
-#[async_trait]
-impl StateStore for FileStateStore {
-    async fn lock(&self) -> AppResult<bool> {
-        fs::create_dir_all(&self.dir)
-            .map_err(|error| AppError::state(format!("create state directory: {error}")))?;
+    fn state_path(&self) -> PathBuf {
+        self.layout.state_dir().join("state.json")
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        self.layout.state_dir().join("run.lock")
+    }
+
+    fn daemon_lock_path(&self) -> PathBuf {
+        self.layout.state_dir().join("daemon.lock")
+    }
+
+    fn acquire(&self, path: &PathBuf) -> AppResult<bool> {
+        fs::create_dir_all(self.layout.state_dir()).map_err(|error| {
+            AppError::state(format!(
+                "create state directory {}: {error}",
+                self.layout.state_dir().display()
+            ))
+        })?;
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .mode(0o600)
-            .open(self.dir.join("run.lock"))
+            .open(path)
             .map_err(|error| AppError::state(format!("open lock: {error}")))?;
         let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if result != 0 {
@@ -64,51 +64,38 @@ impl StateStore for FileStateStore {
         *self.lock.lock().unwrap() = Some(file);
         Ok(true)
     }
+}
 
-    async fn load_country(&self) -> AppResult<Option<String>> {
-        let data = match fs::read(self.dir.join("state.json")) {
-            Ok(data) => data,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(AppError::state(format!("read state: {error}"))),
-        };
-        let state: State = serde_json::from_slice(&data)
-            .map_err(|error| AppError::state(format!("decode state: {error}")))?;
-        if state.schema_version > 1 {
-            return Err(AppError::state(format!(
-                "unsupported state schema version {}",
-                state.schema_version
-            )));
+#[async_trait]
+impl StateStore for FileStateStore {
+    async fn load(&self) -> AppResult<DaemonState> {
+        let path = self.state_path();
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let state: DaemonState = serde_json::from_slice(&bytes).map_err(|error| {
+                    AppError::state(format!("decode {}: {error}", path.display()))
+                })?;
+                if state.schema_version > 1 {
+                    return Err(AppError::state(format!(
+                        "unsupported state schema version {}",
+                        state.schema_version
+                    )));
+                }
+                Ok(state)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(DaemonState::default()),
+            Err(error) => Err(AppError::state(format!("read {}: {error}", path.display()))),
         }
-        let country = state.last_country.trim().to_ascii_uppercase();
-        if !country.is_empty() && !valid_country(&country) {
-            return Err(AppError::state(format!("invalid last_country {country:?}")));
-        }
-        Ok(if country.is_empty() {
-            None
-        } else {
-            Some(country)
-        })
     }
 
-    async fn save_country(&self, country: &str) -> AppResult<()> {
-        let country = country.trim().to_ascii_uppercase();
-        if !valid_country(&country) {
-            return Err(AppError::state(format!("invalid country {country:?}")));
-        }
-        fs::create_dir_all(&self.dir)
-            .map_err(|error| AppError::state(format!("create state directory: {error}")))?;
-        let data = serde_json::to_vec_pretty(&State {
-            schema_version: 1,
-            last_country: country,
-        })
-        .map_err(|error| AppError::state(format!("encode state: {error}")))?;
-        let temp = self
-            .dir
-            .join(format!("state.json.{}.tmp", std::process::id()));
-        write_private(&temp, &data)?;
-        fs::rename(&temp, self.dir.join("state.json"))
-            .map_err(|error| AppError::state(format!("replace state atomically: {error}")))?;
-        Ok(())
+    async fn save(&self, state: &DaemonState) -> AppResult<()> {
+        let bytes = serde_json::to_vec_pretty(state)
+            .map_err(|error| AppError::state(format!("encode state: {error}")))?;
+        atomic_write(&self.state_path(), &bytes, 0o600)
+    }
+
+    async fn lock(&self) -> AppResult<bool> {
+        self.acquire(&self.lock_path())
     }
 
     async fn unlock(&self) {
@@ -118,19 +105,71 @@ impl StateStore for FileStateStore {
             }
         }
     }
+
+    async fn lock_daemon(&self) -> AppResult<bool> {
+        fs::create_dir_all(self.layout.state_dir()).map_err(|error| {
+            AppError::state(format!(
+                "create state directory {}: {error}",
+                self.layout.state_dir().display()
+            ))
+        })?;
+        let path = self.daemon_lock_path();
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|error| AppError::state(format!("open daemon lock: {error}")))?;
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if result != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                return Ok(false);
+            }
+            return Err(AppError::state(format!("lock daemon: {error}")));
+        }
+        *self.daemon_lock.lock().unwrap() = Some(file);
+        Ok(true)
+    }
+
+    async fn unlock_daemon(&self) {
+        if let Some(file) = self.daemon_lock.lock().unwrap().take() {
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
 }
 
-fn write_private(path: &Path, data: &[u8]) -> AppResult<()> {
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|error| AppError::state(format!("create temporary state: {error}")))?;
-    file.write_all(data)
-        .and_then(|_| file.sync_all())
-        .map_err(|error| {
-            let _ = fs::remove_file(path);
-            AppError::state(format!("write state: {error}"))
-        })
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn state_round_trips_and_lock_is_exclusive() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = SystemLayout::new(temp.path(), temp.path().join("home"));
+        let store = FileStateStore::new(layout.clone());
+        let state = DaemonState {
+            last_benchmark_at: Some(42),
+            ..DaemonState::default()
+        };
+        store.save(&state).await.unwrap();
+        assert_eq!(store.load().await.unwrap().last_benchmark_at, Some(42));
+
+        let other = FileStateStore::new(layout);
+        assert!(store.lock().await.unwrap());
+        assert!(!other.lock().await.unwrap());
+        store.unlock().await;
+        assert!(other.lock().await.unwrap());
+        other.unlock().await;
+
+        assert!(store.lock_daemon().await.unwrap());
+        assert!(!other.lock_daemon().await.unwrap());
+        store.unlock_daemon().await;
+        assert!(other.lock_daemon().await.unwrap());
+        other.unlock_daemon().await;
+    }
 }

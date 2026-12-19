@@ -1,6 +1,6 @@
 pkgbase = vpn-geo
-	pkgdesc = Workspace-based NetworkManager VPN prioritizer, diagnostics and regional mirror manager
-	pkgver = 4.0.0
+	pkgdesc = Proxy-aware cross-distro mirror accelerator for Linux package managers
+	pkgver = 5.0.0
 	pkgrel = 1
 	url = https://github.com/zhangyucheng1014-dev/vpn-geo
 	arch = x86_64
@@ -9,9 +9,16 @@ pkgbase = vpn-geo
 	license = MIT
 	makedepends = rust
 	makedepends = cargo
-	depends = networkmanager
+	depends = bash
 	depends = ca-certificates
-	source = vpn-geo-4.0.0.tar.gz::https://github.com/zhangyucheng1014-dev/vpn-geo/archive/refs/tags/v4.0.0.tar.gz
+	depends = coreutils
+	optdepends = pacman: Arch Linux package mirror and proxy management
+	optdepends = yay: Arch AUR helper proxy support
+	optdepends = paru: Arch AUR helper proxy support
+	optdepends = npm: Node.js package registry and proxy management
+	optdepends = pnpm: pnpm registry and proxy management
+	optdepends = yarn: Yarn v1/Berry registry and proxy management
+	source = vpn-geo-5.0.0.tar.gz::https://github.com/zhangyucheng1014-dev/vpn-geo/archive/refs/tags/v5.0.0.tar.gz
 	sha256sums = SKIP
 
 pkgname = vpn-geo

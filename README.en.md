@@ -1,46 +1,91 @@
-# vpn-geo 4.0
+# vpn-geo 5.0: proxy-aware cross-distro mirror accelerator
 
 [![CI](https://github.com/zhangyucheng1014-dev/vpn-geo/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zhangyucheng1014-dev/vpn-geo/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/zhangyucheng1014-dev/vpn-geo?display_name=tag)](https://github.com/zhangyucheng1014-dev/vpn-geo/releases) [![License](https://img.shields.io/github/license/zhangyucheng1014-dev/vpn-geo)](LICENSE)
 
-[中文](README.md) | **English**
+**English** | [中文](README.md)
 
-`vpn-geo` has been fully rewritten again as a four-layer Cargo workspace: `vpn-geo-domain` owns I/O-free rules, `vpn-geo-app` owns use cases and ports, `vpn-geo-infra` owns external adapters, and `vpn-geo-cli` owns parsing and rendering. Every system interaction is injected through `async_trait` ports, so domain behavior is independently testable. Existing 1.x/2.x/3.x configurations and commands remain compatible.
+`vpn-geo` fixes slow package downloads on Linux even when a proxy is already running.
 
-All previous capabilities remain: event-driven NetworkManager VPN disconnect handling, stable-route waiting, GeoIP consensus, country-based autoconnect priority, state locking, regional mirrors, official mirror synchronization, mirror scoring, safe pacman application, VPN/proxy/direct diagnostics, and JSON output. The daemon never connects, disconnects, or switches a VPN.
+It discovers the active proxy, determines the egress country through that proxy, benchmarks country-preferred mirror candidates, and applies the fastest healthy mirror plus matching proxy settings to installed package managers. When the proxy is disabled or unreachable, it switches to direct mode and selects mirrors again over the direct route.
 
-## Architecture
+Version 5.0 is a full rewrite. The old NetworkManager VPN autoconnect-priority feature has been removed; the program now focuses on proxy discovery, egress-country detection, mirror benchmarking, and unattended configuration.
 
-- `crates/vpn-geo-domain`: configuration, catalog, GeoIP consensus, scoring, route classification, disconnect state machine; no Tokio/D-Bus/HTTP dependency.
-- `crates/vpn-geo-app`: ports and use cases for `speed`, `route`, `doctor`, mirrors, and daemon scheduling.
-- `crates/vpn-geo-infra`: reqwest/rustls, zbus D-Bus, nmcli, flock state, official mirror status, mirrorlist, config repository adapters.
-- `crates/vpn-geo-cli`: clap commands, tables, JSON, logging, exit codes.
+## Supported tools
+
+- Arch Linux: `pacman`, `yay`, `paru`
+- Debian / Ubuntu: `apt`
+- Fedora / RHEL: `dnf`
+- openSUSE: `zypper`
+- Node.js: `npm`, `pnpm`, `yarn` (v1 and Berry)
+
+The program detects the distribution and installed managers at startup and only manages tools that exist. `yay` and `paru` use pacman mirrors for official repositories; AUR has no independent mirror list, so only proxy support and pacman mirrors are managed.
+
+## Behavior
+
+- Proxy discovery order: explicit config, proxy environment variables, GNOME/KDE/openSUSE system proxy, then common loopback ports.
+- Every candidate is verified with real GeoIP requests. HTTP, HTTPS, and SOCKS5 are supported without depending on a specific proxy client API.
+- A single-source lightweight IP check runs every 30 seconds. When the public IP, egress country, proxy state, or proxy address is unchanged, no benchmark runs. A change triggers one full detection and benchmark. Periodic re-benchmarking is disabled by default and can be enabled with `rebenchmark_interval`.
+- Mirror selection is country-first: test mirrors in the egress country; if fewer than three exist or all fail, expand to the same region and then globally. Candidates are ranked by `throughput / ln(1 + latency)`.
+- Changes are applied automatically without prompts and logged to systemd journal and state files.
+- In steady state the daemon sends one single-source IP request every 30 seconds; unchanged IPs trigger no benchmark or catalog refresh.
+- Existing environment or desktop proxy endpoints skip loopback scanning. A full default scan tests at most 8 candidates with 2 samples of up to 2 MiB and parallelism 2.
+- Mirror catalogs are cached for 24 hours, so an IP change only re-benchmarks candidates. A daemon singleton lock prevents duplicate background instances.
+- Proxy probes are capped at 5 seconds so a hung proxy falls back to direct mode promptly. For rapidly rotating exit IPs, set `stable_samples = 2` to require two matching observations.
+- After package installation, the privileged helper starts at boot and the user daemon auto-starts at desktop login. It runs silently under low CPU/IO priority and bounded restart limits.
 
 ## Commands
 
 ```bash
-vpn-geo                              # event-driven watcher
-vpn-geo check [--json]
-vpn-geo status [--json] [--no-dbus]
-vpn-geo sources [--json]
-vpn-geo doctor [--json] [--skip-network]
-vpn-geo speed [apply] [--direct] [--json]
-vpn-geo route [compare] [--direct] [--json]
-vpn-geo mirror list [-r cn|hk|jp|us|global] [--json]
-vpn-geo mirror speed [-r jp] [--direct] [--json]
-vpn-geo mirror sync --regions cn,hk,jp,us --per-region 6 [--json] [--output FILE]
-vpn-geo mirror best [-r cn] [--yes] [--json]
-sudo vpn-geo mirror apply cn-tsinghua --yes
+vpn-geo status [--json] [--direct]
+vpn-geo scan [--json] [--direct]
+vpn-geo daemon
+vpn-geo mirrors list [--ecosystem npm]
+vpn-geo mirrors refresh [--direct]
+vpn-geo doctor [--json]
+vpn-geo logs [-n 100]
+vpn-geo restore --yes
 ```
 
-`mirror sync` reads the [official Arch mirror status](https://archlinux.org/mirrors/status/json/) and exports generated `[[mirrors]]` entries. `mirror best` scores throughput and latency; only `--yes` writes the pacman mirrorlist. The built-in catalog has 29 HTTPS sources across CN (8), HK (3), JP (7), US (10), and Global (1).
+Running `vpn-geo` without a subcommand defaults to `status`. Global flags: `-c/--config PATH` and `-v/--verbose`.
 
-## Build
+## Configuration
+
+No configuration file is required; all defaults are automatic. See [examples/config.toml](examples/config.toml). Explicit `--config` takes precedence; otherwise `/etc/vpn-geo/config.toml` is merged with `~/.config/vpn-geo/config.toml`, with user values overriding system values.
+
+Custom mirrors use `[[mirrors]]` with `ecosystem`, optional `target`, `name`, `country_code`, `base_url`, optional `test_url`, `priority`, and `enabled`. Legacy mirror entries from 1.x–4.x are imported; old VPN `[[nodes]]` entries are ignored.
+
+## Mirror catalogs
+
+- Arch: dynamic official mirror status API with all active HTTPS mirrors (400+ mirrors across 60+ countries in live testing).
+- Fedora: MirrorManager metalink/mirrorlist entries from existing repositories.
+- Debian / Ubuntu: built-in regional mirrors plus official mirror-list refresh.
+- openSUSE: MirrorCache mirror lists from existing repositories.
+- npm / pnpm / yarn: official npmjs/yarnpkg plus regional registries such as npmmirror, Tencent, and Huawei, with custom extensions.
+
+## Installation
+
+Arch Linux:
 
 ```bash
-cargo fmt --check
+makepkg -si
+```
+
+Other distributions can use the packaging templates under `packaging/debian/` and `packaging/rpm/`, or build from source:
+
+```bash
+cargo build --locked --workspace --release
+sudo install -Dm755 target/release/vpn-geo /usr/bin/vpn-geo
+```
+
+Unattended operation uses `packaging/vpn-geo-helper.service` (privileged helper) and `packaging/vpn-geo.service` (user daemon). The helper socket is group-restricted, all changes are backed up and atomic, and `vpn-geo restore --yes` restores the pre-takeover state. Only official repositories are modified; third-party repositories, apt security repositories, and `ubuntu-ports` are skipped.
+
+## Build and test
+
+```bash
+cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --all-targets
 cargo build --locked --workspace --release
 ```
 
-Arch Linux users can use the included `PKGBUILD`. Licensed under [MIT](LICENSE).
+See [CHANGELOG.md](CHANGELOG.md) for release notes. Licensed under [MIT](LICENSE).

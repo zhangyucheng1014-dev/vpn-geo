@@ -1,0 +1,53 @@
+# Changelog
+
+## 5.0.0 — 2026-12-19
+
+### 完全重写
+
+`vpn-geo` 从 1.x 的 Go/NetworkManager VPN 节点优先级工具重写为 Rust 5.0 的代理感知跨发行版镜像加速器。
+
+- 移除 NetworkManager、D-Bus、`nmcli`、VPN profile UUID、节点自动连接优先级和旧 `[[nodes]]` 逻辑。
+- 重写为 `domain / app / infra / cli` 四层 Cargo workspace，业务规则与系统 I/O 分离。
+- 新增受限 root 系统助手、用户级 systemd 守护进程、单实例锁、原子写入、备份 manifest 与完整恢复。
+- 保留旧配置中可导入的 `[[mirrors]]`，旧 VPN `[[nodes]]` 会被忽略。
+
+### 代理与 IP 变动检测
+
+- 自动发现代理顺序：显式配置、代理环境变量、GNOME/KDE/openSUSE 系统代理、常见本机回环端口。
+- 支持 HTTP、HTTPS、SOCKS5；不依赖 Clash/Mihomo 控制接口。
+- 后台稳态每 30 秒只执行一次单源 IP 快检；IP、出口国家或代理状态不变时不做完整测速。
+- IP 或代理变化时只完整检测一次；镜像是国家优先、再按延迟与下载吞吐综合评分选最快。
+- 默认关闭周期重测；镜像目录缓存 24 小时，IP 变化不重复拉取大型官方目录。
+- 代理探测单次最多等待 5 秒；代理假死时自动回退直连。
+
+### 下载工具与镜像
+
+- Arch：`pacman`、`yay`、`paru`；管理 mirrorlist 与代理环境包装器。AUR 无独立镜像列表，只管理代理。
+- Debian/Ubuntu：`apt`；只重写官方非 security 源，保留第三方仓库和 `ubuntu-ports`。
+- Fedora/RHEL：`dnf`；从 MirrorManager metalink/mirrorlist 获取 HTTPS 镜像并按 repo 覆盖。
+- openSUSE：`zypper`；从 MirrorCache 获取候选并管理 `/etc/sysconfig/proxy`。
+- Node.js：`npm`、`pnpm`、`yarn`（v1 与 Berry），支持官方、npmmirror、腾讯、华为等 registry。
+- Arch 官方目录实测获取 380+ 个去重 HTTPS 镜像，覆盖 60+ 个国家；目录响应上限 16 MiB。
+
+### 性能与稳定性
+
+- 默认测速最多 8 个候选（实际按同国候选数量动态取 3–8 个）、2 次采样、每次最多 2 MiB、并发 2。
+- 代理端口保持存活时，按目标 + URL 去重，避免同一镜像被重复测速。
+- daemon 单实例锁与 scan 文件锁，避免重复常驻或并发扫描放大流量。
+- systemd 服务使用低 CPU/IO 优先级、内存上限、重启次数限制和 `RestartPreventExitStatus=2`。
+- 运行时代理文件权限为 `0640`（无可用特权组时为 `0600`）；日志中代理凭据脱敏；状态只保存出口 IP 哈希前缀。
+- 隔离压力测试：稳态约 5.4 MiB RSS；重复 daemon 被拒绝；8 个并发 scan 仅 1 个执行；代理假死约 5 秒回退直连。
+
+### 打包与发布
+
+- 提供 Arch `PKGBUILD` / `.SRCINFO`、Debian 打包模板、RPM spec 和 systemd 单元。
+- 发布包包含 Linux `amd64`、`arm64`、`armv7` 二进制、示例配置、服务单元与 SHA-256 校验文件。
+- 安装后系统助手随开机启动，用户级服务在桌面登录时自动常驻后台，不弹窗、不依赖终端。
+
+### 验证
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`
+- `cargo test --locked --workspace --all-targets`（65 项测试）
+- `cargo build --locked --workspace --release`
+- 隔离代理/GeoIP 模拟、并发扫描、重复 daemon、代理黑洞与 IP 抖动测试

@@ -1,19 +1,22 @@
 [Unit]
-Description=VPN node priority manager
-After=NetworkManager.service
-Wants=NetworkManager.service
+Description=vpn-geo proxy-aware mirror manager
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
 
 [Service]
 Type=simple
 ExecStart=/usr/bin/vpn-geo daemon
 Restart=on-failure
 RestartSec=5s
+RestartPreventExitStatus=2
 Nice=10
 CPUWeight=20
 IOWeight=20
-MemoryHigh=48M
-MemoryMax=96M
-TasksMax=32
+MemoryHigh=64M
+MemoryMax=128M
+TasksMax=64
 NoNewPrivileges=true
 PrivateTmp=true
 RestrictSUIDSGID=true

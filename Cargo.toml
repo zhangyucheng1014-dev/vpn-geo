@@ -8,7 +8,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "4.0.0"
+version = "5.0.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -20,15 +20,15 @@ clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 libc = "0.2"
 log = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "system-proxy"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "socks", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.8"
 url = "2"
-zbus = { version = "5", default-features = false, features = ["tokio"] }
-zvariant = "5"
+tempfile = "3"
 vpn-geo-domain = { path = "crates/vpn-geo-domain" }
 vpn-geo-app = { path = "crates/vpn-geo-app" }
 vpn-geo-infra = { path = "crates/vpn-geo-infra" }

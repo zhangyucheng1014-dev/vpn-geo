@@ -8,8 +8,10 @@ pub enum AppError {
     Io(String),
     #[error("HTTP: {0}")]
     Http(String),
-    #[error("NetworkManager: {0}")]
-    NetworkManager(String),
+    #[error("helper: {0}")]
+    Helper(String),
+    #[error("permission: {0}")]
+    Permission(String),
     #[error("state: {0}")]
     State(String),
     #[error("timeout: {0}")]
@@ -25,8 +27,11 @@ impl AppError {
     pub fn http(value: impl Into<String>) -> Self {
         Self::Http(value.into())
     }
-    pub fn nm(value: impl Into<String>) -> Self {
-        Self::NetworkManager(value.into())
+    pub fn helper(value: impl Into<String>) -> Self {
+        Self::Helper(value.into())
+    }
+    pub fn permission(value: impl Into<String>) -> Self {
+        Self::Permission(value.into())
     }
     pub fn state(value: impl Into<String>) -> Self {
         Self::State(value.into())
@@ -35,7 +40,8 @@ impl AppError {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Domain(DomainError::Config(_))
-            | Self::Domain(DomainError::InvalidArgument(_)) => 2,
+            | Self::Domain(DomainError::InvalidArgument(_))
+            | Self::Permission(_) => 2,
             Self::Domain(DomainError::NotFound(_)) => 3,
             _ => 1,
         }

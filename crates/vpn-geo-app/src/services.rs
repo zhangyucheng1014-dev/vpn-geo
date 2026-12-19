@@ -1,45 +1,44 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
+use futures_util::future::join_all;
 use log::{debug, info, warn};
 use vpn_geo_domain::{
     catalog,
     config::Config,
-    decision,
+    decision::{self, CandidateScope},
     model::{
-        DoctorCheck, DoctorReport, Location, Mirror, NetworkStatus, Region, SpeedResult,
-        SyncSummary,
+        ApplyReport, DaemonState, DoctorCheck, DoctorReport, Ecosystem, GeoIpProbe, Location,
+        ManagerStatus, MirrorCandidate, ObservationKey, ProxyCandidate, ProxyEndpoint, ProxySource,
+        ProxyView, ScanReport, SelectionResult,
     },
-    policy::{DisconnectPolicy, Transition, VpnState},
+    policy::{ObservationDebouncer, should_rebenchmark},
 };
 
 use crate::{
     AppError, AppResult,
-    ports::{
-        ConfigSource, GeoIpGateway, MirrorGateway, NetworkGateway, PriorityGateway, SpeedGateway,
-        StateStore, VpnEventStream,
-    },
+    ports::{AppPorts, ManagerApplyPlan, ScanOptions},
 };
 
-pub struct App<P> {
+const CATALOG_REFRESH_SECONDS: u64 = 24 * 60 * 60;
+
+pub struct App<P: AppPorts> {
     pub config: Config,
-    pub config_path: std::path::PathBuf,
-    pub ports: Arc<P>,
+    pub config_path: PathBuf,
+    pub ports: P,
 }
 
-#[async_trait::async_trait]
-pub trait AppPorts: Send + Sync {
-    type Config: ConfigSource;
-    type GeoIp: GeoIpGateway;
-    type Network: NetworkGateway;
-    type Priority: PriorityGateway;
-    type Speed: SpeedGateway;
-    type Mirror: MirrorGateway;
-    type State: StateStore;
-    type Events: VpnEventStream;
+struct SelectionContext<'a> {
+    proxy: Option<&'a ProxyEndpoint>,
+    location: &'a Location,
+    proxied: bool,
 }
 
-impl<P> App<P> {
-    pub fn new(config: Config, config_path: std::path::PathBuf, ports: Arc<P>) -> Self {
+impl<P: AppPorts> App<P> {
+    pub fn new(config: Config, config_path: PathBuf, ports: P) -> Self {
         Self {
             config,
             config_path,
@@ -48,426 +47,1118 @@ impl<P> App<P> {
     }
 }
 
-pub async fn load_config(source: &impl ConfigSource, path: &Path) -> AppResult<Config> {
-    source.load(path).await
+pub fn epoch_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
-pub async fn locate(
-    geoip: &impl GeoIpGateway,
-    config: &Config,
-    direct: bool,
-) -> AppResult<Location> {
-    let votes = geoip.votes(config, direct).await?;
-    decision::geoip_consensus(votes, config.geoip.min_agreement).map_err(AppError::Http)
-}
-
-pub async fn speed_nodes<P>(
-    app: &App<P>,
-    direct: bool,
-    apply: bool,
-) -> AppResult<(Location, Vec<SpeedResult>, bool)>
-where
-    P: PortsSpeed,
-{
-    let location = locate(app.ports.geoip(), &app.config, direct).await?;
-    let candidates = decision::nearest_nodes(
-        &app.config.nodes,
-        &location,
-        app.config.benchmark.candidate_countries,
-    );
-    if candidates.is_empty() {
-        return Err(AppError::Domain(vpn_geo_domain::DomainError::not_found(
-            "no nodes have both latitude/longitude and test_url",
-        )));
+pub async fn scan<P: AppPorts>(app: &App<P>, options: ScanOptions) -> AppResult<ScanReport> {
+    if !app.ports.state().lock().await? {
+        return Err(AppError::state("another vpn-geo scan is already running"));
     }
-    let targets = candidates
-        .into_iter()
-        .map(|(node, distance)| (node.name, node.test_url.unwrap_or_default(), Some(distance)))
-        .collect();
-    let results = speed(&app.config, app.ports.speed(), targets, direct).await?;
-    let mut changed = false;
-    if apply {
-        let best = decision::best_result(&results).ok_or_else(|| {
-            AppError::Domain(vpn_geo_domain::DomainError::not_found(
-                "no successful speed result to apply",
-            ))
-        })?;
-        changed = app
+    let result = scan_locked(app, options).await;
+    app.ports.state().unlock().await;
+    result
+}
+
+async fn scan_locked<P: AppPorts>(app: &App<P>, options: ScanOptions) -> AppResult<ScanReport> {
+    let mut state = app.ports.state().load().await?;
+    let now = epoch_seconds();
+    let mut warnings = Vec::new();
+    let (proxy_candidate, probe) = resolve_egress(app, options.direct, &mut warnings).await?;
+    let observation = observation_key(proxy_candidate.as_ref(), &probe);
+    let proxied = proxy_candidate.is_some();
+    let proxy_endpoint = proxy_candidate
+        .as_ref()
+        .map(|candidate| candidate.endpoint.clone());
+
+    let mut installed = app.ports.user_managers().detect().await?;
+    for manager in app.ports.system_managers().detect().await? {
+        if !installed.contains(&manager) {
+            installed.push(manager);
+        }
+    }
+    if !app.config.managers.enabled.is_empty() {
+        installed.retain(|manager| app.config.managers.enabled.contains(manager));
+    }
+
+    let mirror_ecosystems = canonical_mirror_ecosystems(&installed);
+    let mut selections = Vec::new();
+    let catalog_fresh = state
+        .catalog_refreshed_at
+        .is_some_and(|refreshed| now.saturating_sub(refreshed) < CATALOG_REFRESH_SECONDS);
+    let mut refreshed_catalogs = false;
+    for ecosystem in &mirror_ecosystems {
+        let refresh = options.refresh
+            || !catalog_fresh
+            || state
+                .catalog_cache
+                .get(ecosystem.as_str())
+                .is_none_or(Vec::is_empty);
+        let live = match app
             .ports
-            .priority()
-            .promote_node(&app.config, &best.label)
-            .await?;
-    }
-    Ok((location, results, changed))
-}
-
-async fn speed(
-    config: &Config,
-    gateway: &impl SpeedGateway,
-    targets: Vec<(String, String, Option<f64>)>,
-    direct: bool,
-) -> AppResult<Vec<SpeedResult>> {
-    gateway
-        .measure(
-            targets,
-            config.benchmark.samples,
-            config.benchmark.request_timeout,
-            config.benchmark.download_bytes,
-            config.benchmark.parallel,
-            direct,
-        )
-        .await
-}
-
-pub async fn route<P>(
-    app: &App<P>,
-    compare: bool,
-    direct: bool,
-) -> AppResult<(Option<NetworkStatus>, Location, Vec<SpeedResult>)>
-where
-    P: PortsSpeed,
-{
-    let status = app.ports.network().status().await.ok();
-    let location = locate(app.ports.geoip(), &app.config, direct).await?;
-    let test_url = "https://speed.cloudflare.com/__down?bytes=1000000";
-    let mut results = speed(
-        &app.config,
-        app.ports.speed(),
-        vec![("current-route".to_owned(), test_url.to_owned(), None)],
-        false,
-    )
-    .await?;
-    if compare {
-        let direct_results = speed(
-            &app.config,
-            app.ports.speed(),
-            vec![("direct-baseline".to_owned(), test_url.to_owned(), None)],
-            true,
-        )
-        .await?;
-        results.extend(direct_results);
-    }
-    Ok((status, location, results))
-}
-
-pub fn mirror_catalog(config: &Config) -> (Vec<Mirror>, bool) {
-    let custom: Vec<Mirror> = config
-        .mirrors
-        .iter()
-        .filter(|mirror| mirror.enabled)
-        .cloned()
-        .collect();
-    if custom.is_empty() {
-        (catalog::built_in(), true)
-    } else {
-        (custom, false)
-    }
-}
-
-pub async fn mirror_speed<P>(
-    app: &App<P>,
-    region: Option<Region>,
-    direct: bool,
-) -> AppResult<Vec<SpeedResult>>
-where
-    P: PortsSpeed,
-{
-    let (mirrors, _) = mirror_catalog(&app.config);
-    let selected = catalog::select(&mirrors, region);
-    if selected.is_empty() {
-        return Err(AppError::Domain(vpn_geo_domain::DomainError::not_found(
-            "no mirrors match the selected region",
-        )));
-    }
-    let targets = selected
-        .into_iter()
-        .map(|mirror| (mirror.name, mirror.test_url, None))
-        .collect();
-    speed(&app.config, app.ports.speed(), targets, direct).await
-}
-
-pub async fn mirror_best<P>(
-    app: &App<P>,
-    region: Option<Region>,
-    direct: bool,
-    apply: bool,
-) -> AppResult<(Mirror, SpeedResult, Vec<SpeedResult>, Option<String>)>
-where
-    P: PortsMirror,
-{
-    let results = mirror_speed(app, region, direct).await?;
-    let best = decision::best_result(&results).ok_or_else(|| {
-        AppError::Domain(vpn_geo_domain::DomainError::not_found(
-            "all mirror speed tests failed",
-        ))
-    })?;
-    let (mirrors, _) = mirror_catalog(&app.config);
-    let mirror = mirrors
-        .into_iter()
-        .find(|mirror| mirror.name == best.label)
-        .ok_or_else(|| {
-            AppError::Internal(format!(
-                "cannot map speed result {:?} to a mirror",
-                best.label
-            ))
-        })?;
-    let applied = if apply {
-        Some(app.ports.mirror().apply(&mirror).await?)
-    } else {
-        None
-    };
-    Ok((mirror, best.clone(), results, applied))
-}
-
-pub async fn mirror_sync<P>(
-    app: &App<P>,
-    regions: &[Region],
-    per_region: usize,
-) -> AppResult<(Vec<Mirror>, SyncSummary)>
-where
-    P: PortsMirror,
-{
-    app.ports.mirror().sync_official(regions, per_region).await
-}
-
-pub async fn mirror_apply<P>(app: &App<P>, name: &str) -> AppResult<String>
-where
-    P: PortsMirror,
-{
-    let (mirrors, _) = mirror_catalog(&app.config);
-    let mirror = mirrors
-        .into_iter()
-        .find(|mirror| mirror.name == name)
-        .ok_or_else(|| {
-            AppError::Domain(vpn_geo_domain::DomainError::not_found(format!(
-                "unknown mirror source {name:?}"
-            )))
-        })?;
-    app.ports.mirror().apply(&mirror).await
-}
-
-pub async fn doctor<P>(app: &App<P>, skip_network: bool) -> DoctorReport
-where
-    P: PortsDoctor,
-{
-    let (mirrors, built_in) = mirror_catalog(&app.config);
-    let network_status = if skip_network {
-        None
-    } else {
-        app.ports.network().status().await.ok()
-    };
-    let location = if skip_network {
-        None
-    } else {
-        locate(app.ports.geoip(), &app.config, false).await.ok()
-    };
-    let mirror_count = mirrors.len();
-    let probe = if skip_network || mirrors.is_empty() {
-        None
-    } else {
-        app.ports
-            .speed()
-            .measure(
-                mirrors
-                    .into_iter()
-                    .take(1)
-                    .map(|mirror| (mirror.name, mirror.test_url, None))
-                    .collect(),
-                1,
-                Duration::from_secs(3),
-                4096,
-                1,
-                false,
-            )
+            .catalog()
+            .candidates(*ecosystem, &app.config, proxy_endpoint.as_ref(), refresh)
             .await
-            .ok()
-    };
-    DoctorReport {
-        checks: vec![
-            DoctorCheck {
-                name: "configuration".into(),
-                ok: true,
-                detail: app.config_path.display().to_string(),
-            },
-            DoctorCheck {
-                name: "nodes".into(),
-                ok: !app.config.nodes.is_empty(),
-                detail: format!("{} configured", app.config.nodes.len()),
-            },
-            DoctorCheck {
-                name: "geoip_sources".into(),
-                ok: !app.config.geoip.urls.is_empty(),
-                detail: format!("{} configured", app.config.geoip.urls.len()),
-            },
-            DoctorCheck {
-                name: "mirrors".into(),
-                ok: mirror_count > 0,
-                detail: format!(
-                    "{} available{}",
-                    mirror_count,
-                    if built_in { " (built-in)" } else { "" }
-                ),
-            },
-            DoctorCheck {
-                name: "mirror_reachability".into(),
-                ok: probe
-                    .as_ref()
-                    .is_some_and(|results| results.iter().any(|result| result.error.is_none())),
-                detail: "one-source probe".into(),
-            },
-            DoctorCheck {
-                name: "networkmanager".into(),
-                ok: network_status.is_some(),
-                detail: if network_status.is_some() {
-                    "OK".into()
-                } else {
-                    "unavailable".into()
-                },
-            },
-            DoctorCheck {
-                name: "public_ip_location".into(),
-                ok: location.is_some(),
-                detail: location
-                    .map(|value| value.country_code)
-                    .unwrap_or_else(|| "unavailable".into()),
-            },
-        ],
-    }
-}
-
-pub async fn daemon<P>(app: &App<P>) -> AppResult<()>
-where
-    P: PortsDaemon,
-{
-    let mut events = app.ports.events();
-    let mut state = if events.initial_vpn_active().await? {
-        VpnState::Connected
-    } else {
-        VpnState::Disconnected
-    };
-    info!(
-        "NetworkManager monitoring started (vpn_active={})",
-        matches!(state, VpnState::Connected)
-    );
-    let policy = DisconnectPolicy {
-        settle_delay: app.config.settle_delay,
-        quiet_period: app.config.quiet_period,
-        ..DisconnectPolicy::default()
-    };
-    let mut job: Option<tokio::task::JoinHandle<()>> = None;
-    loop {
-        tokio::select! {
-            _ = daemon_shutdown() => break,
-            event = events.wait_event() => {
-                event?;
-                let current = if events.current_vpn_active().await? { VpnState::Connected } else { VpnState::Disconnected };
-                match policy.transition(state, current) {
-                    Transition::StartDisconnectJob => {
-                        if let Some(task) = job.take() { task.abort(); }
-                        job = Some(spawn_disconnect(app, policy.clone()));
-                    }
-                    Transition::CancelDisconnectJob => {
-                        if let Some(task) = job.take() { task.abort(); }
-                    }
-                    Transition::None => {}
-                }
-                state = current;
+        {
+            Ok(candidates) => Some(candidates),
+            Err(error) => {
+                warnings.push(format!(
+                    "{} catalog query failed: {error}",
+                    ecosystem.as_str()
+                ));
+                None
+            }
+        };
+        if refresh {
+            if let Some(live) = &live {
+                state
+                    .catalog_cache
+                    .insert(ecosystem.as_str().to_owned(), live.clone());
+                refreshed_catalogs = true;
+            }
+        }
+        let candidates =
+            merge_candidates_with_live(app, &state, *ecosystem, live.as_deref().unwrap_or(&[]));
+        if candidates.is_empty() {
+            warnings.push(format!(
+                "no mirror candidates are available for {}",
+                ecosystem.as_str()
+            ));
+            continue;
+        }
+        let groups = group_candidates(candidates);
+        for (target, group) in groups {
+            let context = SelectionContext {
+                proxy: proxy_endpoint.as_ref(),
+                location: &probe.location,
+                proxied,
+            };
+            if let Some(selection) =
+                select_and_measure(app, *ecosystem, target, &group, &context, &mut warnings).await?
+            {
+                selections.push(selection);
             }
         }
     }
-    if let Some(task) = job {
-        task.abort();
+
+    let user_managers: Vec<_> = installed
+        .iter()
+        .copied()
+        .filter(|manager| manager.is_user_level())
+        .collect();
+    let system_managers: Vec<_> = installed
+        .iter()
+        .copied()
+        .filter(|manager| manager.is_system_level())
+        .collect();
+    let user_mirror_set: HashSet<_> = user_managers
+        .iter()
+        .filter_map(|manager| canonical_mirror(*manager))
+        .collect();
+    let system_mirror_set: HashSet<_> = system_managers
+        .iter()
+        .filter_map(|manager| canonical_mirror(*manager))
+        .collect();
+
+    let mut applied = Vec::new();
+    if app.config.managers.apply_user && !user_managers.is_empty() {
+        let plan = ManagerApplyPlan {
+            proxied,
+            proxy: proxy_endpoint.clone(),
+            managers: user_managers,
+            selections: selections
+                .iter()
+                .filter(|selection| user_mirror_set.contains(&selection.ecosystem))
+                .cloned()
+                .collect(),
+        };
+        match app.ports.user_managers().apply(&plan).await {
+            Ok(reports) => applied.extend(reports),
+            Err(error) => warnings.push(format!("user configuration update failed: {error}")),
+        }
     }
+    if app.config.managers.apply_system && !system_managers.is_empty() {
+        let mut system_managers = system_managers;
+        if system_managers
+            .iter()
+            .any(|manager| matches!(manager, Ecosystem::Yay | Ecosystem::Paru))
+            && !system_managers.contains(&Ecosystem::Pacman)
+        {
+            system_managers.push(Ecosystem::Pacman);
+        }
+        let plan = ManagerApplyPlan {
+            proxied,
+            proxy: proxy_endpoint.clone(),
+            managers: system_managers,
+            selections: selections
+                .iter()
+                .filter(|selection| system_mirror_set.contains(&selection.ecosystem))
+                .cloned()
+                .collect(),
+        };
+        match app.ports.system_apply().apply(&plan).await {
+            Ok(reports) => applied.extend(reports),
+            Err(error) => warnings.push(format!("system configuration update failed: {error}")),
+        }
+    }
+
+    let report = ScanReport {
+        generated_at: now,
+        proxied,
+        proxy: ProxyView {
+            active: proxied,
+            source: proxy_candidate.as_ref().map(|candidate| candidate.source),
+            endpoint: proxy_candidate
+                .as_ref()
+                .map(|candidate| candidate.endpoint.redacted()),
+        },
+        exit_country: Some(probe.location.country_code.clone()),
+        latitude: Some(probe.location.latitude),
+        longitude: Some(probe.location.longitude),
+        egress_latency_ms: probe.latency_ms,
+        selections,
+        applied,
+        warnings,
+    };
+    state.last_observation = Some(observation);
+    state.last_report = Some(report.clone());
+    state.last_benchmark_at = Some(now);
+    if refreshed_catalogs {
+        state.catalog_refreshed_at = Some(now);
+    }
+    app.ports.state().save(&state).await?;
+    Ok(report)
+}
+
+fn merge_candidates_with_live<P: AppPorts>(
+    app: &App<P>,
+    state: &DaemonState,
+    ecosystem: Ecosystem,
+    live: &[MirrorCandidate],
+) -> Vec<MirrorCandidate> {
+    let mut candidates: Vec<MirrorCandidate> = app
+        .config
+        .mirrors
+        .iter()
+        .filter(|mirror| mirror.ecosystem == ecosystem && mirror.enabled)
+        .cloned()
+        .collect();
+    candidates.extend(catalog::built_in(ecosystem, &pacman_arch()));
+    if let Some(cached) = state.catalog_cache.get(ecosystem.as_str()) {
+        candidates.extend(cached.iter().cloned());
+    }
+    candidates.extend(live.iter().cloned());
+    merge_candidates(candidates)
+}
+
+async fn select_and_measure<P: AppPorts>(
+    app: &App<P>,
+    ecosystem: Ecosystem,
+    target: Option<String>,
+    candidates: &[MirrorCandidate],
+    context: &SelectionContext<'_>,
+    warnings: &mut Vec<String>,
+) -> AppResult<Option<SelectionResult>> {
+    let (pool, scope) = decision::candidate_pool(
+        candidates,
+        Some(&context.location.country_code),
+        app.config.country_min_candidates,
+        app.config.benchmark.candidate_limit,
+    );
+    if pool.is_empty() {
+        return Ok(None);
+    }
+    let mut results = app
+        .ports
+        .speed()
+        .measure(&pool, &app.config, context.proxy)
+        .await?;
+    if decision::best_result(&results).is_none() && scope != CandidateScope::Global {
+        let fallback = decision::global_pool(candidates, app.config.benchmark.candidate_limit);
+        if !fallback.is_empty() {
+            let mut extra = app
+                .ports
+                .speed()
+                .measure(&fallback, &app.config, context.proxy)
+                .await?;
+            results.append(&mut extra);
+        }
+    }
+    let ranked = decision::rank_results(&results);
+    let Some(selected) = ranked.iter().find(|result| result.error.is_none()).cloned() else {
+        warnings.push(format!(
+            "all {} candidates failed for {}{}",
+            results.len(),
+            ecosystem.as_str(),
+            target
+                .as_deref()
+                .map(|value| format!("[{value}]"))
+                .unwrap_or_default()
+        ));
+        return Ok(None);
+    };
+    let fallbacks = ranked
+        .into_iter()
+        .filter(|result| {
+            result.error.is_none() && result.candidate.base_url != selected.candidate.base_url
+        })
+        .take(app.config.fallback_count)
+        .collect();
+    Ok(Some(SelectionResult {
+        ecosystem,
+        target,
+        exit_country: Some(context.location.country_code.clone()),
+        proxied: context.proxied,
+        tested: results.len(),
+        selected: Some(selected),
+        fallbacks,
+    }))
+}
+
+pub async fn probe_status<P: AppPorts>(
+    app: &App<P>,
+    direct: bool,
+) -> AppResult<(
+    ProxyView,
+    GeoIpProbe,
+    Vec<ManagerStatus>,
+    Option<ScanReport>,
+)> {
+    let state = app.ports.state().load().await?;
+    let mut warnings = Vec::new();
+    let (proxy_candidate, probe) = resolve_egress(app, direct, &mut warnings).await?;
+    let mut statuses = app.ports.user_managers().status().await?;
+    statuses.extend(app.ports.system_managers().status().await?);
+    statuses.sort_by_key(|status| status.manager);
+    let view = ProxyView {
+        active: proxy_candidate.is_some(),
+        source: proxy_candidate.as_ref().map(|candidate| candidate.source),
+        endpoint: proxy_candidate
+            .as_ref()
+            .map(|candidate| candidate.endpoint.redacted()),
+    };
+    Ok((view, probe, statuses, state.last_report))
+}
+
+pub async fn resolve_egress<P: AppPorts>(
+    app: &App<P>,
+    direct_override: bool,
+    warnings: &mut Vec<String>,
+) -> AppResult<(Option<ProxyCandidate>, GeoIpProbe)> {
+    resolve_egress_with(app, direct_override, false, warnings).await
+}
+
+async fn resolve_egress_quick<P: AppPorts>(
+    app: &App<P>,
+    direct_override: bool,
+    warnings: &mut Vec<String>,
+) -> AppResult<(Option<ProxyCandidate>, GeoIpProbe)> {
+    resolve_egress_with(app, direct_override, true, warnings).await
+}
+
+async fn resolve_egress_with<P: AppPorts>(
+    app: &App<P>,
+    direct_override: bool,
+    quick: bool,
+    warnings: &mut Vec<String>,
+) -> AppResult<(Option<ProxyCandidate>, GeoIpProbe)> {
+    if !direct_override {
+        let mut discovered = match app.ports.proxy_discovery().discover(&app.config).await {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                warnings.push(format!("proxy discovery failed: {error}"));
+                Vec::new()
+            }
+        };
+        if discovered
+            .iter()
+            .any(|candidate| candidate.source == ProxySource::Config)
+        {
+            discovered.retain(|candidate| candidate.source == ProxySource::Config);
+        }
+        discovered.sort_by_key(|candidate| candidate.priority);
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
+        for candidate in discovered {
+            if seen.insert(candidate.endpoint.to_url_string()) {
+                unique.push(candidate);
+            }
+        }
+        let mut index = 0;
+        while index < unique.len() {
+            let priority = unique[index].priority;
+            let mut end = index + 1;
+            while end < unique.len() && unique[end].priority == priority {
+                end += 1;
+            }
+            let group = &unique[index..end];
+            let probes = group.iter().map(|candidate| {
+                let endpoint = &candidate.endpoint;
+                async move {
+                    let result = if quick {
+                        app.ports
+                            .geoip()
+                            .probe_quick(&app.config, Some(endpoint))
+                            .await
+                    } else {
+                        app.ports.geoip().probe(&app.config, Some(endpoint)).await
+                    };
+                    result.map(|probe| (candidate.clone(), probe))
+                }
+            });
+            let outcomes = join_all(probes).await;
+            let mut successes = Vec::new();
+            for outcome in outcomes {
+                match outcome {
+                    Ok(value) => successes.push(value),
+                    Err(error) => debug!("proxy candidate failed: {error}"),
+                }
+            }
+            if let Some((candidate, probe)) = successes
+                .into_iter()
+                .min_by(|left, right| left.1.latency_ms.total_cmp(&right.1.latency_ms))
+            {
+                return Ok((Some(candidate), probe));
+            }
+            index = end;
+        }
+        warnings
+            .push("no configured or discovered proxy is reachable; using direct route".to_owned());
+    }
+    let probe = if quick {
+        app.ports.geoip().probe_quick(&app.config, None).await?
+    } else {
+        app.ports.geoip().probe(&app.config, None).await?
+    };
+    Ok((None, probe))
+}
+
+pub async fn list_mirrors<P: AppPorts>(
+    app: &App<P>,
+    ecosystem: Option<Ecosystem>,
+    refresh: bool,
+    direct: bool,
+) -> AppResult<Vec<MirrorCandidate>> {
+    let state = app.ports.state().load().await?;
+    let proxy = if refresh {
+        let mut warnings = Vec::new();
+        resolve_egress(app, direct, &mut warnings)
+            .await
+            .ok()
+            .and_then(|(candidate, _)| candidate.map(|candidate| candidate.endpoint))
+    } else {
+        None
+    };
+    let requested: Vec<_> = ecosystem.map(|value| vec![value]).unwrap_or_else(|| {
+        vec![
+            Ecosystem::Pacman,
+            Ecosystem::Apt,
+            Ecosystem::Dnf,
+            Ecosystem::Zypper,
+            Ecosystem::Npm,
+            Ecosystem::Pnpm,
+            Ecosystem::Yarn,
+        ]
+    });
+    let mut result = Vec::new();
+    let mut cache = state.catalog_cache.clone();
+    for item in requested {
+        let canonical = item.mirror_ecosystem().unwrap_or(item);
+        let mut candidates: Vec<_> = app
+            .config
+            .mirrors
+            .iter()
+            .filter(|mirror| mirror.ecosystem == canonical && mirror.enabled)
+            .cloned()
+            .collect();
+        candidates.extend(catalog::built_in(canonical, &pacman_arch()));
+        if let Some(cached) = state.catalog_cache.get(canonical.as_str()) {
+            candidates.extend(cached.iter().cloned());
+        }
+        let live = app
+            .ports
+            .catalog()
+            .candidates(canonical, &app.config, proxy.as_ref(), refresh)
+            .await?;
+        if refresh {
+            cache.insert(canonical.as_str().to_owned(), live.clone());
+        }
+        candidates.extend(live);
+        result.extend(merge_candidates(candidates));
+    }
+    if refresh {
+        let mut state = state;
+        state.catalog_cache = cache;
+        app.ports.state().save(&state).await?;
+    }
+    result.sort_by(|left, right| {
+        left.ecosystem
+            .cmp(&right.ecosystem)
+            .then_with(|| right.priority.cmp(&left.priority))
+            .then_with(|| left.country_code.cmp(&right.country_code))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    result.dedup_by(|left, right| left.identity() == right.identity());
+    Ok(result)
+}
+
+pub async fn restore<P: AppPorts>(app: &App<P>) -> AppResult<Vec<ApplyReport>> {
+    let mut reports = app.ports.user_managers().restore().await?;
+    reports.extend(app.ports.system_apply().restore().await?);
+    let mut state = app.ports.state().load().await?;
+    state.last_observation = None;
+    state.last_report = None;
+    state.last_benchmark_at = None;
+    app.ports.state().save(&state).await?;
+    Ok(reports)
+}
+
+pub async fn doctor<P: AppPorts>(app: &App<P>) -> DoctorReport {
+    let state = app.ports.state().load().await.unwrap_or_default();
+    let mut checks = vec![DoctorCheck {
+        name: "configuration".to_owned(),
+        ok: true,
+        detail: app.config_path.display().to_string(),
+    }];
+    match app.ports.proxy_discovery().discover(&app.config).await {
+        Ok(candidates) => checks.push(DoctorCheck {
+            name: "proxy_discovery".to_owned(),
+            ok: !candidates.is_empty(),
+            detail: if candidates.is_empty() {
+                "no proxy candidate found".to_owned()
+            } else {
+                candidates
+                    .iter()
+                    .map(|candidate| {
+                        format!(
+                            "{}={}",
+                            candidate.source.as_str(),
+                            candidate.endpoint.redacted()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+        }),
+        Err(error) => checks.push(DoctorCheck {
+            name: "proxy_discovery".to_owned(),
+            ok: false,
+            detail: error.to_string(),
+        }),
+    }
+    let mut warnings = Vec::new();
+    match resolve_egress(app, false, &mut warnings).await {
+        Ok((proxy, probe)) => checks.push(DoctorCheck {
+            name: "egress".to_owned(),
+            ok: true,
+            detail: format!(
+                "{} via {} ({:.1} ms)",
+                probe.location.country_code,
+                proxy
+                    .map(|candidate| candidate.endpoint.redacted())
+                    .unwrap_or_else(|| "direct".to_owned()),
+                probe.latency_ms
+            ),
+        }),
+        Err(error) => checks.push(DoctorCheck {
+            name: "egress".to_owned(),
+            ok: false,
+            detail: error.to_string(),
+        }),
+    }
+    let mut statuses = app.ports.user_managers().status().await.unwrap_or_default();
+    statuses.extend(
+        app.ports
+            .system_managers()
+            .status()
+            .await
+            .unwrap_or_default(),
+    );
+    let installed = statuses.iter().filter(|status| status.installed).count();
+    checks.push(DoctorCheck {
+        name: "managers".to_owned(),
+        ok: installed > 0,
+        detail: statuses
+            .iter()
+            .map(|status| {
+                format!(
+                    "{}={}",
+                    status.manager.as_str(),
+                    if status.installed {
+                        "installed"
+                    } else {
+                        "absent"
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    });
+    let helper_available = app.ports.system_apply().available().await;
+    checks.push(DoctorCheck {
+        name: "system_helper".to_owned(),
+        ok: helper_available,
+        detail: if helper_available {
+            "available".to_owned()
+        } else {
+            "unavailable; system mirror/proxy writes may be skipped".to_owned()
+        },
+    });
+    checks.push(DoctorCheck {
+        name: "catalog_cache".to_owned(),
+        ok: true,
+        detail: format!("{} cached ecosystems", state.catalog_cache.len()),
+    });
+    DoctorReport { checks }
+}
+
+pub async fn daemon<P: AppPorts>(app: &App<P>) -> AppResult<()> {
+    if !app.ports.state().lock_daemon().await? {
+        return Err(AppError::state("another vpn-geo daemon is already running"));
+    }
+    let result = daemon_locked(app).await;
+    app.ports.state().unlock_daemon().await;
+    result
+}
+
+async fn daemon_locked<P: AppPorts>(app: &App<P>) -> AppResult<()> {
+    let mut state = app.ports.state().load().await?;
+    let mut debouncer = ObservationDebouncer::new(app.config.stable_samples);
+    if let Some(observation) = state.last_observation.clone() {
+        debouncer.seed(observation);
+    }
+    let mut last_benchmark_at = state.last_benchmark_at;
+    let mut initial_scan_needed = state.last_report.is_none()
+        || should_rebenchmark(
+            last_benchmark_at,
+            epoch_seconds(),
+            app.config.rebenchmark_interval,
+        );
+    if !initial_scan_needed {
+        let mut warnings = Vec::new();
+        match resolve_egress_quick(app, false, &mut warnings).await {
+            Ok((proxy, probe)) => {
+                let observation = observation_key(proxy.as_ref(), &probe);
+                initial_scan_needed = debouncer.observe(observation).is_some();
+            }
+            Err(error) => warn!("initial egress probe failed: {error}"),
+        }
+    }
+    if initial_scan_needed {
+        match scan(
+            app,
+            ScanOptions {
+                direct: false,
+                refresh: false,
+            },
+        )
+        .await
+        {
+            Ok(report) => {
+                last_benchmark_at = Some(report.generated_at);
+                state = app.ports.state().load().await?;
+                if let Some(observation) = state.last_observation.clone() {
+                    debouncer.seed(observation);
+                }
+            }
+            Err(error) => warn!("initial scan failed: {error}"),
+        }
+    }
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|error| AppError::io(format!("install SIGTERM handler: {error}")))?;
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = term.recv() => break,
+            _ = tokio::time::sleep(app.config.poll_interval) => {}
+        }
+        let mut warnings = Vec::new();
+        match resolve_egress_quick(app, false, &mut warnings).await {
+            Ok((proxy, probe)) => {
+                let observation = observation_key(proxy.as_ref(), &probe);
+                let changed = debouncer.observe(observation).is_some();
+                let due = should_rebenchmark(
+                    last_benchmark_at,
+                    epoch_seconds(),
+                    app.config.rebenchmark_interval,
+                );
+                if changed || due {
+                    info!(
+                        "proxy/egress change detected; refreshing mirrors (proxied={}, country={})",
+                        proxy.is_some(),
+                        probe.location.country_code
+                    );
+                    match scan(
+                        app,
+                        ScanOptions {
+                            direct: false,
+                            refresh: false,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(report) => {
+                            last_benchmark_at = Some(report.generated_at);
+                            state = app.ports.state().load().await?;
+                            if let Some(observation) = state.last_observation.clone() {
+                                debouncer.seed(observation);
+                            }
+                        }
+                        Err(error) => warn!("scan failed: {error}"),
+                    }
+                }
+            }
+            Err(error) => warn!("egress probe failed: {error}"),
+        }
+    }
+    debug!("daemon stopped");
     Ok(())
 }
 
-fn spawn_disconnect<P>(app: &App<P>, policy: DisconnectPolicy) -> tokio::task::JoinHandle<()>
-where
-    P: PortsDaemon,
-{
-    let ports = app.ports.clone();
-    let config = app.config.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(policy.settle_delay).await;
-        if let Err(error) = process_disconnect(ports, config).await {
-            warn!("disconnect processing failed; no unsafe retry: {error}");
-        }
-    })
-}
-
-async fn process_disconnect<P>(ports: Arc<P>, config: Config) -> AppResult<()>
-where
-    P: PortsDaemon,
-{
-    if !ports.state().lock().await? {
-        debug!("disconnect processing already in progress; skipping duplicate event");
-        return Ok(());
-    }
-    let outcome = async {
-        let votes = ports.geoip().votes(&config, false).await?;
-        let location =
-            decision::geoip_consensus(votes, config.geoip.min_agreement).map_err(AppError::Http)?;
-        if ports.state().load_country().await?.as_deref() == Some(location.country_code.as_str()) {
-            debug!("country unchanged; no priority update");
-            return Ok(());
-        }
-        if !config
-            .nodes
-            .iter()
-            .any(|node| node.country == location.country_code)
-        {
-            info!("no configured node matches detected country; no changes made");
-            return Ok(());
-        }
-        ports
-            .priority()
-            .promote_country(&config, &location.country_code)
-            .await?;
-        ports.state().save_country(&location.country_code).await?;
-        info!("disconnect processed (country={})", location.country_code);
-        Ok(())
-    }
-    .await;
-    ports.state().unlock().await;
-    outcome
-}
-
-async fn daemon_shutdown() {
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .expect("install SIGTERM handler");
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
+fn observation_key(proxy: Option<&ProxyCandidate>, probe: &GeoIpProbe) -> ObservationKey {
+    ObservationKey {
+        proxied: proxy.is_some(),
+        proxy: proxy.map(|candidate| candidate.endpoint.redacted()),
+        country_code: Some(probe.location.country_code.clone()),
+        fingerprint: probe.location.ip_hash.clone(),
     }
 }
 
-pub trait PortsSpeed: Send + Sync {
-    type GeoIp: GeoIpGateway;
-    type Network: NetworkGateway;
-    type Speed: SpeedGateway;
-    type Priority: PriorityGateway;
-    fn geoip(&self) -> &Self::GeoIp;
-    fn network(&self) -> &Self::Network;
-    fn speed(&self) -> &Self::Speed;
-    fn priority(&self) -> &Self::Priority;
+fn canonical_mirror_ecosystems(installed: &[Ecosystem]) -> Vec<Ecosystem> {
+    let mut result = Vec::new();
+    for manager in installed {
+        if let Some(mirror) = canonical_mirror(*manager) {
+            if !result.contains(&mirror) {
+                result.push(mirror);
+            }
+        }
+    }
+    result
 }
 
-pub trait PortsMirror: PortsSpeed {
-    type Mirror: MirrorGateway;
-    fn mirror(&self) -> &Self::Mirror;
+fn canonical_mirror(manager: Ecosystem) -> Option<Ecosystem> {
+    match manager {
+        Ecosystem::Pnpm => Some(Ecosystem::Npm),
+        other => other.mirror_ecosystem(),
+    }
 }
 
-pub trait PortsDoctor: PortsSpeed {
-    fn events_unused() {}
+fn group_candidates(
+    candidates: Vec<MirrorCandidate>,
+) -> BTreeMap<Option<String>, Vec<MirrorCandidate>> {
+    let mut groups: BTreeMap<Option<String>, Vec<MirrorCandidate>> = BTreeMap::new();
+    for candidate in candidates {
+        groups
+            .entry(candidate.target.clone())
+            .or_default()
+            .push(candidate);
+    }
+    groups
 }
 
-pub trait PortsDaemon: Send + Sync + 'static {
-    type GeoIp: GeoIpGateway;
-    type Priority: PriorityGateway;
-    type State: StateStore;
-    type Events: VpnEventStream;
-    fn geoip(&self) -> &Self::GeoIp;
-    fn priority(&self) -> &Self::Priority;
-    fn state(&self) -> &Self::State;
-    fn events(&self) -> Self::Events;
+fn merge_candidates(candidates: Vec<MirrorCandidate>) -> Vec<MirrorCandidate> {
+    let mut unique = Vec::new();
+    let mut seen = HashSet::new();
+    let mut sorted = candidates;
+    sorted.sort_by(|left, right| {
+        right
+            .priority
+            .cmp(&left.priority)
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.base_url.cmp(&right.base_url))
+    });
+    for candidate in sorted {
+        let identity = (
+            candidate.ecosystem,
+            candidate.target.clone(),
+            candidate.base_url.clone(),
+        );
+        if seen.insert(identity) {
+            unique.push(candidate);
+        }
+    }
+    unique
+}
+
+pub fn pacman_arch() -> String {
+    match std::env::consts::ARCH {
+        "x86_64" => "x86_64".to_owned(),
+        "aarch64" => "aarch64".to_owned(),
+        "arm" => "armv7h".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+pub fn empty_scan_report() -> ScanReport {
+    ScanReport {
+        generated_at: epoch_seconds(),
+        proxied: false,
+        proxy: ProxyView {
+            active: false,
+            source: None,
+            endpoint: None,
+        },
+        exit_country: None,
+        latitude: None,
+        longitude: None,
+        egress_latency_ms: 0.0,
+        selections: Vec::new(),
+        applied: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use async_trait::async_trait;
+    use vpn_geo_domain::model::{
+        ApplyReport, BenchmarkResult, Ecosystem, GeoIpProbe, Location, ManagerStatus,
+        MirrorCandidate, ProxyCandidate, ProxyEndpoint, ProxySource,
+    };
+
+    use super::*;
+    use crate::ports::{
+        AppPorts, GeoIpGateway, ManagerGateway, MirrorCatalogGateway, ProxyDiscoverer,
+        SpeedGateway, StateStore, SystemApplyGateway,
+    };
+
+    struct FakeProxy(Vec<ProxyCandidate>);
+
+    #[async_trait]
+    impl ProxyDiscoverer for FakeProxy {
+        async fn discover(&self, _config: &Config) -> AppResult<Vec<ProxyCandidate>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeGeoIp {
+        full: AtomicUsize,
+        quick: AtomicUsize,
+    }
+
+    impl FakeGeoIp {
+        fn sample(proxy: Option<&ProxyEndpoint>) -> GeoIpProbe {
+            GeoIpProbe {
+                location: Location {
+                    country_code: if proxy.is_some() { "JP" } else { "US" }.to_owned(),
+                    latitude: 35.0,
+                    longitude: 139.0,
+                    source: "fake".to_owned(),
+                    agreement: 2,
+                    ip_hash: Some(
+                        if proxy.is_some() {
+                            "proxy-jp"
+                        } else {
+                            "direct-us"
+                        }
+                        .to_owned(),
+                    ),
+                },
+                latency_ms: 10.0,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl GeoIpGateway for FakeGeoIp {
+        async fn probe(
+            &self,
+            _config: &Config,
+            proxy: Option<&ProxyEndpoint>,
+        ) -> AppResult<GeoIpProbe> {
+            self.full.fetch_add(1, Ordering::Relaxed);
+            Ok(Self::sample(proxy))
+        }
+
+        async fn probe_quick(
+            &self,
+            _config: &Config,
+            proxy: Option<&ProxyEndpoint>,
+        ) -> AppResult<GeoIpProbe> {
+            self.quick.fetch_add(1, Ordering::Relaxed);
+            Ok(Self::sample(proxy))
+        }
+    }
+
+    struct FakeSpeed;
+
+    #[async_trait]
+    impl SpeedGateway for FakeSpeed {
+        async fn measure(
+            &self,
+            candidates: &[MirrorCandidate],
+            _config: &Config,
+            _proxy: Option<&ProxyEndpoint>,
+        ) -> AppResult<Vec<BenchmarkResult>> {
+            Ok(candidates
+                .iter()
+                .map(|candidate| BenchmarkResult {
+                    candidate: candidate.clone(),
+                    latency_ms: Some(10.0),
+                    bytes: 1024,
+                    mbps: 100.0,
+                    error: None,
+                })
+                .collect())
+        }
+    }
+
+    struct FakeCatalog;
+
+    #[async_trait]
+    impl MirrorCatalogGateway for FakeCatalog {
+        async fn candidates(
+            &self,
+            ecosystem: Ecosystem,
+            _config: &Config,
+            _proxy: Option<&ProxyEndpoint>,
+            _refresh: bool,
+        ) -> AppResult<Vec<MirrorCandidate>> {
+            Ok(vec![MirrorCandidate {
+                ecosystem,
+                target: None,
+                name: "jp-fast".to_owned(),
+                country_code: "JP".to_owned(),
+                region: "asia".to_owned(),
+                base_url: "https://jp.example/".to_owned(),
+                test_url: Some("https://jp.example/file".to_owned()),
+                priority: 100,
+                source: "fake".to_owned(),
+                enabled: true,
+            }])
+        }
+    }
+
+    struct FakeManagers {
+        installed: Vec<Ecosystem>,
+        applied: Mutex<Vec<ManagerApplyPlan>>,
+    }
+
+    #[async_trait]
+    impl ManagerGateway for FakeManagers {
+        async fn detect(&self) -> AppResult<Vec<Ecosystem>> {
+            Ok(self.installed.clone())
+        }
+
+        async fn status(&self) -> AppResult<Vec<ManagerStatus>> {
+            Ok(self
+                .installed
+                .iter()
+                .map(|manager| ManagerStatus {
+                    manager: *manager,
+                    installed: true,
+                    managed: false,
+                    proxy_configured: false,
+                    config_path: None,
+                    current_mirror: None,
+                    notes: Vec::new(),
+                })
+                .collect())
+        }
+
+        async fn apply(&self, plan: &ManagerApplyPlan) -> AppResult<Vec<ApplyReport>> {
+            self.applied.lock().unwrap().push(plan.clone());
+            Ok(plan
+                .managers
+                .iter()
+                .map(|manager| ApplyReport {
+                    manager: *manager,
+                    changed: true,
+                    summary: "fake".to_owned(),
+                })
+                .collect())
+        }
+
+        async fn restore(&self) -> AppResult<Vec<ApplyReport>> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct FakeSystemApply {
+        available: bool,
+        applied: Mutex<Vec<ManagerApplyPlan>>,
+    }
+
+    #[async_trait]
+    impl SystemApplyGateway for FakeSystemApply {
+        async fn apply(&self, plan: &ManagerApplyPlan) -> AppResult<Vec<ApplyReport>> {
+            self.applied.lock().unwrap().push(plan.clone());
+            Ok(plan
+                .managers
+                .iter()
+                .map(|manager| ApplyReport {
+                    manager: *manager,
+                    changed: true,
+                    summary: "fake-system".to_owned(),
+                })
+                .collect())
+        }
+
+        async fn restore(&self) -> AppResult<Vec<ApplyReport>> {
+            Ok(Vec::new())
+        }
+
+        async fn available(&self) -> bool {
+            self.available
+        }
+    }
+
+    #[derive(Default)]
+    struct MemoryState {
+        state: Mutex<DaemonState>,
+    }
+
+    #[async_trait]
+    impl StateStore for MemoryState {
+        async fn load(&self) -> AppResult<DaemonState> {
+            Ok(self.state.lock().unwrap().clone())
+        }
+
+        async fn save(&self, state: &DaemonState) -> AppResult<()> {
+            *self.state.lock().unwrap() = state.clone();
+            Ok(())
+        }
+
+        async fn lock(&self) -> AppResult<bool> {
+            Ok(true)
+        }
+
+        async fn unlock(&self) {}
+
+        async fn lock_daemon(&self) -> AppResult<bool> {
+            Ok(true)
+        }
+
+        async fn unlock_daemon(&self) {}
+    }
+
+    struct Fakes {
+        proxy: FakeProxy,
+        geoip: FakeGeoIp,
+        speed: FakeSpeed,
+        catalog: FakeCatalog,
+        user: FakeManagers,
+        system: FakeManagers,
+        system_apply: FakeSystemApply,
+        state: MemoryState,
+    }
+
+    impl AppPorts for Fakes {
+        fn proxy_discovery(&self) -> &dyn ProxyDiscoverer {
+            &self.proxy
+        }
+        fn geoip(&self) -> &dyn GeoIpGateway {
+            &self.geoip
+        }
+        fn speed(&self) -> &dyn SpeedGateway {
+            &self.speed
+        }
+        fn catalog(&self) -> &dyn MirrorCatalogGateway {
+            &self.catalog
+        }
+        fn user_managers(&self) -> &dyn ManagerGateway {
+            &self.user
+        }
+        fn system_managers(&self) -> &dyn ManagerGateway {
+            &self.system
+        }
+        fn system_apply(&self) -> &dyn SystemApplyGateway {
+            &self.system_apply
+        }
+        fn state(&self) -> &dyn StateStore {
+            &self.state
+        }
+    }
+
+    fn fakes(with_proxy: bool) -> Fakes {
+        Fakes {
+            proxy: FakeProxy(if with_proxy {
+                vec![ProxyCandidate::new(
+                    ProxyEndpoint::parse("http://127.0.0.1:7897").unwrap(),
+                    ProxySource::Loopback,
+                )]
+            } else {
+                Vec::new()
+            }),
+            geoip: FakeGeoIp::default(),
+            speed: FakeSpeed,
+            catalog: FakeCatalog,
+            user: FakeManagers {
+                installed: vec![Ecosystem::Npm],
+                applied: Mutex::new(Vec::new()),
+            },
+            system: FakeManagers {
+                installed: vec![Ecosystem::Pacman],
+                applied: Mutex::new(Vec::new()),
+            },
+            system_apply: FakeSystemApply {
+                available: true,
+                applied: Mutex::new(Vec::new()),
+            },
+            state: MemoryState::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_uses_proxy_country_and_applies_both_scopes() {
+        let app = App::new(Config::default(), PathBuf::from("test.toml"), fakes(true));
+        let report = scan(
+            &app,
+            ScanOptions {
+                direct: false,
+                refresh: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(report.proxied);
+        assert_eq!(report.exit_country.as_deref(), Some("JP"));
+        assert_eq!(app.ports.user.applied.lock().unwrap().len(), 1);
+        assert_eq!(app.ports.system_apply.applied.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn direct_scan_switches_to_direct_country() {
+        let app = App::new(Config::default(), PathBuf::from("test.toml"), fakes(true));
+        let report = scan(
+            &app,
+            ScanOptions {
+                direct: true,
+                refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!report.proxied);
+        assert_eq!(report.exit_country.as_deref(), Some("US"));
+    }
+
+    #[test]
+    fn pnpm_reuses_the_npm_registry_selection() {
+        assert_eq!(canonical_mirror(Ecosystem::Pnpm), Some(Ecosystem::Npm));
+        assert_eq!(canonical_mirror(Ecosystem::Yay), Some(Ecosystem::Pacman));
+    }
+
+    #[tokio::test]
+    async fn quick_egress_probe_uses_single_source_gateway() {
+        let app = App::new(Config::default(), PathBuf::from("test.toml"), fakes(true));
+        let mut warnings = Vec::new();
+        let (proxy, probe) = resolve_egress_quick(&app, false, &mut warnings)
+            .await
+            .unwrap();
+        assert!(proxy.is_some());
+        assert_eq!(probe.location.country_code, "JP");
+        assert_eq!(app.ports.geoip.full.load(Ordering::Relaxed), 0);
+        assert!(app.ports.geoip.quick.load(Ordering::Relaxed) >= 1);
+    }
 }

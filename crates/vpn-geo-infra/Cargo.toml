@@ -15,10 +15,12 @@ log.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 toml.workspace = true
 url.workspace = true
-zbus.workspace = true
-zvariant.workspace = true
 vpn-geo-app.workspace = true
 vpn-geo-domain.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

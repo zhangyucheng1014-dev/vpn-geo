@@ -1,0 +1,26 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	cargo build --locked --release --workspace --bin vpn-geo
+
+override_dh_auto_test:
+	cargo test --locked --workspace --all-targets
+
+override_dh_auto_install:
+	install -Dm755 target/release/vpn-geo debian/vpn-geo/usr/bin/vpn-geo
+	install -Dm644 packaging/vpn-geo-helper.service \
+		debian/vpn-geo/usr/lib/systemd/system/vpn-geo-helper.service
+	install -Dm644 packaging/vpn-geo.service \
+		debian/vpn-geo/usr/lib/systemd/user/vpn-geo.service
+	install -Dm644 packaging/vpn-geo.tmpfiles \
+		debian/vpn-geo/usr/lib/tmpfiles.d/vpn-geo.conf
+	install -Dm644 examples/config.toml \
+		debian/vpn-geo/usr/share/doc/vpn-geo/config.toml
+	install -Dm644 README.md debian/vpn-geo/usr/share/doc/vpn-geo/README.md
+	install -Dm644 LICENSE debian/vpn-geo/usr/share/doc/vpn-geo/copyright
+
+override_dh_auto_clean:
+	cargo clean
