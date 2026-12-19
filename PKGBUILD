@@ -1,6 +1,6 @@
 # Maintainer: zhangyucheng1014-dev <zhangyucheng1014-dev@users.noreply.github.com>
 pkgname=vpn-geo
-pkgver=5.0.0
+pkgver=5.0.1
 pkgrel=1
 pkgdesc='Proxy-aware cross-distro mirror accelerator for Linux package managers'
 arch=('x86_64' 'aarch64' 'armv7h')
@@ -21,12 +21,14 @@ sha256sums=('SKIP')
 
 build() {
   cd "${pkgname}-${pkgver}"
+  unset CFLAGS CXXFLAGS LDFLAGS LTOFLAGS DEBUG_CFLAGS DEBUG_CXXFLAGS
   export CARGO_TARGET_DIR=target
   cargo build --frozen --release --workspace --target-dir target
 }
 
 check() {
   cd "${pkgname}-${pkgver}"
+  unset CFLAGS CXXFLAGS LDFLAGS LTOFLAGS DEBUG_CFLAGS DEBUG_CXXFLAGS
   cargo test --frozen --workspace --all-targets
 }
 

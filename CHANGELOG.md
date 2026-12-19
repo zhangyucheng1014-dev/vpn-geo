@@ -1,5 +1,18 @@
 # Changelog
 
+## 5.0.1 — 2026-12-19
+
+### 修复
+
+- 修复 Arch `PKGBUILD` 在开启 makepkg `-flto=auto` / `CFLAGS` 时触发 `ring` 静态符号链接失败的问题。
+- 在 `build()` 与 `check()` 中为 Rust/cc 构建清空 makepkg 的 C/C++ 编译与 LTO 环境变量；GitHub 三平台 release 二进制和运行行为不变。
+- 修正 Release 压缩包内 `vpn-geo.service` 的可执行路径，使其与 `/usr/bin/vpn-geo` 一致。
+
+### 新增
+
+- 新增 `packaging/install.sh`，Release 自动生成 `vpn-geo-install.sh` 与 `.sha256`。
+- 支持 `curl -fsSL .../vpn-geo-install.sh | sudo bash` 一键安装：自动识别 `amd64` / `arm64` / `armv7`、校验压缩包 SHA-256、核对二进制版本、启用系统助手与全局用户守护，并在当前登录会话可用时直接启动用户服务。
+
 ## 5.0.0 — 2026-12-19
 
 ### 完全重写

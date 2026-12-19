@@ -100,6 +100,30 @@ apply_user = true
 
 ## 安装
 
+### curl 一键安装（systemd Linux）
+
+支持 `x86_64`、`aarch64`、`armv7`，自动识别当前架构并安装与发行版无关的通用二进制：
+
+```bash
+curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/latest/download/vpn-geo-install.sh | sudo bash
+```
+
+需要固定版本时，将 URL 中的 `latest/download` 换成对应标签，例如：
+
+```bash
+curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/download/v5.0.1/vpn-geo-install.sh | sudo bash
+```
+
+安装脚本本身只是一个下载和执行入口：它会下载当前架构的 Release 压缩包，核对 `.sha256` 校验值，执行一次二进制 `--version` 检查，再安装 `/usr/bin/vpn-geo`、systemd 单元和 tmpfiles 配置。启用系统助手和全局用户服务后，如果当前登录会话可用，会直接重启用户守护进程；否则下次桌面登录自动启动。
+
+如果希望先检查脚本内容再运行：
+
+```bash
+curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/latest/download/vpn-geo-install.sh -o /tmp/vpn-geo-install.sh
+less /tmp/vpn-geo-install.sh
+sudo bash /tmp/vpn-geo-install.sh
+```
+
 ### Arch Linux
 
 ```bash
@@ -124,7 +148,7 @@ systemctl --user start vpn-geo.service
 
 ### 其他发行版
 
-仓库提供 `packaging/debian/` 与 `packaging/rpm/vpn-geo.spec` 打包模板。也可以从源码构建：
+可以通过上面的 `curl` 脚本通用安装。仓库同时提供 `packaging/debian/` 与 `packaging/rpm/vpn-geo.spec` 打包模板；也可以从源码构建：
 
 ```bash
 cargo build --locked --workspace --release
@@ -132,6 +156,20 @@ sudo install -Dm755 target/release/vpn-geo /usr/bin/vpn-geo
 ```
 
 无人值守运行需要按发行版安装并启用 `packaging/vpn-geo-helper.service` 和 `packaging/vpn-geo.service`。
+
+`curl` 安装不写入发行版软件包数据库。卸载前先停止服务并清理文件：
+
+```bash
+sudo systemctl disable --now vpn-geo-helper.service
+sudo systemctl --global disable vpn-geo.service
+systemctl --user disable --now vpn-geo.service
+sudo rm -f /usr/bin/vpn-geo /usr/lib/systemd/system/vpn-geo-helper.service \
+  /usr/lib/systemd/user/vpn-geo.service /usr/lib/tmpfiles.d/vpn-geo.conf
+sudo rm -rf /usr/share/doc/vpn-geo
+sudo systemctl daemon-reload
+```
+
+如需先恢复 vpn-geo 接管前的镜像配置，在卸载前运行 `vpn-geo restore --yes`。
 
 ## 安全与恢复
 

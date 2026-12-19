@@ -64,13 +64,35 @@ Custom mirrors use `[[mirrors]]` with `ecosystem`, optional `target`, `name`, `c
 
 ## Installation
 
-Arch Linux:
+### curl installer (systemd Linux)
+
+The installer supports `x86_64`, `aarch64`, and `armv7`. It detects the CPU architecture, downloads the matching release archive, verifies its SHA-256 checksum, checks the binary version, installs the units, and enables the system helper plus the global user service:
+
+```bash
+curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/latest/download/vpn-geo-install.sh | sudo bash
+```
+
+For a pinned release, replace `latest/download` with the release tag:
+
+```bash
+curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/download/v5.0.1/vpn-geo-install.sh | sudo bash
+```
+
+To inspect the installer before running it:
+
+```bash
+curl -fsSL https://github.com/zhangyucheng1014-dev/vpn-geo/releases/latest/download/vpn-geo-install.sh -o /tmp/vpn-geo-install.sh
+less /tmp/vpn-geo-install.sh
+sudo bash /tmp/vpn-geo-install.sh
+```
+
+### Arch Linux
 
 ```bash
 makepkg -si
 ```
 
-Other distributions can use the packaging templates under `packaging/debian/` and `packaging/rpm/`, or build from source:
+Other systemd distributions can use the curl installer above. Packaging templates are available under `packaging/debian/` and `packaging/rpm/`, or you can build from source:
 
 ```bash
 cargo build --locked --workspace --release
@@ -78,6 +100,8 @@ sudo install -Dm755 target/release/vpn-geo /usr/bin/vpn-geo
 ```
 
 Unattended operation uses `packaging/vpn-geo-helper.service` (privileged helper) and `packaging/vpn-geo.service` (user daemon). The helper socket is group-restricted, all changes are backed up and atomic, and `vpn-geo restore --yes` restores the pre-takeover state. Only official repositories are modified; third-party repositories, apt security repositories, and `ubuntu-ports` are skipped.
+
+The curl installer does not register files in a distribution package database. To remove it, stop and disable the units, delete the installed files, and reload systemd. Run `vpn-geo restore --yes` first if you want to restore the mirror configuration from before vpn-geo took it over.
 
 ## Build and test
 
