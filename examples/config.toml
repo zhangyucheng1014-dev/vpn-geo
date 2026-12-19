@@ -6,6 +6,8 @@ poll_interval = "30s"
 # `vpn-geo scan` triggers a full scan once.
 rebenchmark_interval = "0s"
 stable_samples = 1
+# Reserved slots for the egress country; remaining slots cover other countries
+# in the same region and across regions, then the fastest measured mirror wins.
 country_min_candidates = 3
 fallback_count = 4
 
@@ -29,7 +31,7 @@ min_agreement = 2
 candidate_limit = 8
 samples = 2
 request_timeout = "8s"
-download_bytes = 2097152
+download_bytes = 1048576
 parallel = 2
 
 [managers]
@@ -45,7 +47,7 @@ apply_user = true
 # name = "my-arch-mirror"
 # country_code = "CN"
 # base_url = "https://mirror.example/archlinux"
-# test_url = "https://mirror.example/archlinux/core/os/x86_64/core.db.tar.gz"
+# test_url = "https://mirror.example/archlinux/extra/os/x86_64/extra.db.tar.gz"
 # priority = 200
 # enabled = true
 #

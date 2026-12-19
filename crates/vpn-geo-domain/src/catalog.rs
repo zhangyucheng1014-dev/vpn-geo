@@ -185,7 +185,7 @@ pub fn built_in(ecosystem: Ecosystem, arch: &str) -> Vec<MirrorCandidate> {
                 country_code: (*country_code).to_owned(),
                 region: region_for_country(country_code).to_owned(),
                 base_url: (*base).to_owned(),
-                test_url: Some(format!("{base}/core/os/{arch}/core.db.tar.gz")),
+                test_url: Some(format!("{base}/extra/os/{arch}/extra.db.tar.gz")),
                 priority: 0,
                 source: "built-in".to_owned(),
                 enabled: true,

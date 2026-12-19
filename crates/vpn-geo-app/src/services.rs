@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use futures_util::future::join_all;
@@ -35,6 +35,7 @@ struct SelectionContext<'a> {
     proxy: Option<&'a ProxyEndpoint>,
     location: &'a Location,
     proxied: bool,
+    preferred_country: Option<&'a str>,
 }
 
 impl<P: AppPorts> App<P> {
@@ -70,11 +71,17 @@ async fn scan_locked<P: AppPorts>(app: &App<P>, options: ScanOptions) -> AppResu
     let (proxy_candidate, probe) = resolve_egress(app, options.direct, &mut warnings).await?;
     let observation = observation_key(proxy_candidate.as_ref(), &probe);
     let proxied = proxy_candidate.is_some();
+    let preferred_country = state.last_direct_country.clone();
     let proxy_endpoint = proxy_candidate
         .as_ref()
         .map(|candidate| candidate.endpoint.clone());
 
     let installed = detect_managers(app).await?;
+    let previous_selections = state
+        .last_report
+        .as_ref()
+        .map(|report| report.selections.clone())
+        .unwrap_or_default();
 
     let mirror_ecosystems = canonical_mirror_ecosystems(&installed);
     let mut selections = Vec::new();
@@ -127,9 +134,23 @@ async fn scan_locked<P: AppPorts>(app: &App<P>, options: ScanOptions) -> AppResu
                 proxy: proxy_endpoint.as_ref(),
                 location: &probe.location,
                 proxied,
+                preferred_country: preferred_country.as_deref(),
             };
-            if let Some(selection) =
-                select_and_measure(app, *ecosystem, target, &group, &context, &mut warnings).await?
+            let previous_url = previous_selections
+                .iter()
+                .find(|selection| selection.ecosystem == *ecosystem && selection.target == target)
+                .and_then(|selection| selection.selected.as_ref())
+                .map(|result| result.candidate.base_url.as_str());
+            if let Some(selection) = select_and_measure(
+                app,
+                *ecosystem,
+                target,
+                &group,
+                previous_url,
+                &context,
+                &mut warnings,
+            )
+            .await?
             {
                 selections.push(selection);
             }
@@ -165,6 +186,9 @@ async fn scan_locked<P: AppPorts>(app: &App<P>, options: ScanOptions) -> AppResu
         warnings,
     };
     state.last_observation = Some(observation);
+    if !proxied {
+        state.last_direct_country = Some(probe.location.country_code.clone());
+    }
     state.last_report = Some(report.clone());
     state.last_benchmark_at = Some(now);
     if refreshed_catalogs {
@@ -309,10 +333,11 @@ async fn select_and_measure<P: AppPorts>(
     ecosystem: Ecosystem,
     target: Option<String>,
     candidates: &[MirrorCandidate],
+    previous_url: Option<&str>,
     context: &SelectionContext<'_>,
     warnings: &mut Vec<String>,
 ) -> AppResult<Option<SelectionResult>> {
-    let (pool, scope) = decision::candidate_pool(
+    let (mut pool, scope) = decision::candidate_pool(
         candidates,
         Some(&context.location.country_code),
         app.config.country_min_candidates,
@@ -321,6 +346,20 @@ async fn select_and_measure<P: AppPorts>(
     if pool.is_empty() {
         return Ok(None);
     }
+    let limit = app
+        .config
+        .benchmark
+        .candidate_limit
+        .max(app.config.country_min_candidates)
+        .max(1);
+    if context.proxied {
+        if let Some(preferred) = context.preferred_country {
+            if !preferred.eq_ignore_ascii_case(&context.location.country_code) {
+                include_country_candidate(&mut pool, candidates, preferred, limit);
+            }
+        }
+    }
+    include_incumbent(&mut pool, candidates, previous_url, limit);
     let mut results = app
         .ports
         .speed()
@@ -368,6 +407,56 @@ async fn select_and_measure<P: AppPorts>(
     }))
 }
 
+fn include_incumbent(
+    pool: &mut Vec<MirrorCandidate>,
+    candidates: &[MirrorCandidate],
+    previous_url: Option<&str>,
+    limit: usize,
+) {
+    let Some(previous_url) = previous_url else {
+        return;
+    };
+    if pool
+        .iter()
+        .any(|candidate| candidate.base_url == previous_url)
+    {
+        return;
+    }
+    let Some(previous) = candidates
+        .iter()
+        .find(|candidate| candidate.enabled && candidate.base_url == previous_url)
+    else {
+        return;
+    };
+    if pool.len() >= limit {
+        pool.pop();
+    }
+    pool.push(previous.clone());
+}
+
+fn include_country_candidate(
+    pool: &mut Vec<MirrorCandidate>,
+    candidates: &[MirrorCandidate],
+    country_code: &str,
+    limit: usize,
+) {
+    if pool
+        .iter()
+        .any(|candidate| candidate.country_code.eq_ignore_ascii_case(country_code))
+    {
+        return;
+    }
+    let Some(candidate) = candidates.iter().find(|candidate| {
+        candidate.enabled && candidate.country_code.eq_ignore_ascii_case(country_code)
+    }) else {
+        return;
+    };
+    if pool.len() >= limit {
+        pool.pop();
+    }
+    pool.push(candidate.clone());
+}
+
 pub async fn probe_status<P: AppPorts>(
     app: &App<P>,
     direct: bool,
@@ -398,23 +487,40 @@ pub async fn resolve_egress<P: AppPorts>(
     direct_override: bool,
     warnings: &mut Vec<String>,
 ) -> AppResult<(Option<ProxyCandidate>, GeoIpProbe)> {
-    resolve_egress_with(app, direct_override, false, warnings).await
+    let check = resolve_egress_detailed(app, direct_override, false, warnings).await?;
+    Ok((check.proxy, check.probe))
 }
 
+#[cfg(test)]
 async fn resolve_egress_quick<P: AppPorts>(
     app: &App<P>,
     direct_override: bool,
     warnings: &mut Vec<String>,
 ) -> AppResult<(Option<ProxyCandidate>, GeoIpProbe)> {
-    resolve_egress_with(app, direct_override, true, warnings).await
+    let check = resolve_egress_detailed(app, direct_override, true, warnings).await?;
+    Ok((check.proxy, check.probe))
 }
 
-async fn resolve_egress_with<P: AppPorts>(
+#[derive(Clone, Debug)]
+struct EgressCheck {
+    proxy: Option<ProxyCandidate>,
+    probe: GeoIpProbe,
+    proxy_configured: bool,
+}
+
+impl EgressCheck {
+    fn observation(&self) -> ObservationKey {
+        observation_key(self.proxy.as_ref(), &self.probe)
+    }
+}
+
+async fn resolve_egress_detailed<P: AppPorts>(
     app: &App<P>,
     direct_override: bool,
     quick: bool,
     warnings: &mut Vec<String>,
-) -> AppResult<(Option<ProxyCandidate>, GeoIpProbe)> {
+) -> AppResult<EgressCheck> {
+    let mut proxy_configured = false;
     if !direct_override {
         let mut discovered = match app.ports.proxy_discovery().discover(&app.config).await {
             Ok(candidates) => candidates,
@@ -437,6 +543,7 @@ async fn resolve_egress_with<P: AppPorts>(
                 unique.push(candidate);
             }
         }
+        proxy_configured = !unique.is_empty();
         let mut index = 0;
         while index < unique.len() {
             let priority = unique[index].priority;
@@ -446,7 +553,11 @@ async fn resolve_egress_with<P: AppPorts>(
             }
             let group = &unique[index..end];
             if let Some((candidate, probe)) = probe_proxy_group(app, group, quick).await {
-                return Ok((Some(candidate), probe));
+                return Ok(EgressCheck {
+                    proxy: Some(candidate),
+                    probe,
+                    proxy_configured: true,
+                });
             }
             index = end;
         }
@@ -458,7 +569,11 @@ async fn resolve_egress_with<P: AppPorts>(
     } else {
         app.ports.geoip().probe(&app.config, None).await?
     };
-    Ok((None, probe))
+    Ok(EgressCheck {
+        proxy: None,
+        probe,
+        proxy_configured,
+    })
 }
 
 async fn probe_proxy_group<P: AppPorts>(
@@ -617,6 +732,7 @@ pub async fn restore<P: AppPorts>(app: &App<P>) -> AppResult<Vec<ApplyReport>> {
     reports.extend(app.ports.system_apply().restore().await?);
     let mut state = app.ports.state().load().await?;
     state.last_observation = None;
+    state.last_direct_country = None;
     state.last_report = None;
     state.last_benchmark_at = None;
     app.ports.state().save(&state).await?;
@@ -732,111 +848,265 @@ pub async fn daemon<P: AppPorts>(app: &App<P>) -> AppResult<()> {
 }
 
 async fn daemon_locked<P: AppPorts>(app: &App<P>) -> AppResult<()> {
-    let mut state = app.ports.state().load().await?;
-    let mut debouncer = ObservationDebouncer::new(app.config.stable_samples);
-    if let Some(observation) = state.last_observation.clone() {
-        debouncer.seed(observation);
-    }
-    let mut last_benchmark_at = state.last_benchmark_at;
-    let mut initial_scan_needed = state.last_report.is_none()
-        || should_rebenchmark(
-            last_benchmark_at,
-            epoch_seconds(),
-            app.config.rebenchmark_interval,
-        );
-    if !initial_scan_needed {
-        let mut warnings = Vec::new();
-        match resolve_egress_quick(app, false, &mut warnings).await {
-            Ok((proxy, probe)) => {
-                let observation = observation_key(proxy.as_ref(), &probe);
-                let had_stable_observation = debouncer.stable().is_some();
-                let previously_stable = debouncer.stable() == Some(&observation);
-                let changed = debouncer.observe(observation).is_some();
-                initial_scan_needed = !had_stable_observation || changed;
-                if !initial_scan_needed && previously_stable {
-                    if let Some(report) = state.last_report.as_ref() {
-                        let proxy_endpoint = proxy.as_ref().map(|candidate| &candidate.endpoint);
-                        if let Err(error) =
-                            reconcile_runtime_configuration(app, report, proxy_endpoint).await
-                        {
-                            warn!("initial configuration reconciliation failed: {error}");
-                        }
-                    }
+    let state = app.ports.state().load().await?;
+    let mut runtime = DaemonRuntime::new(state, app.config.stable_samples);
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|error| AppError::io(format!("install SIGTERM handler: {error}")))?;
+
+    loop {
+        match runtime.sync_once(app, true).await {
+            Ok(SyncOutcome::Complete) => break,
+            Ok(SyncOutcome::RetryProxy) => {
+                if !wait_until_tick(PROXY_RETRY_DELAY, &mut term).await {
+                    debug!("daemon stopped");
+                    return Ok(());
                 }
             }
-            Err(error) => warn!("initial egress probe failed: {error}"),
+            Err(error) => {
+                warn!(
+                    "initial egress check failed: {error}; retrying in {}s",
+                    PROXY_RETRY_DELAY.as_secs()
+                );
+                if !wait_until_tick(PROXY_RETRY_DELAY, &mut term).await {
+                    debug!("daemon stopped");
+                    return Ok(());
+                }
+            }
         }
     }
-    if initial_scan_needed {
-        match scan(
+
+    let mut next_delay = app.config.poll_interval;
+    loop {
+        if !wait_until_tick(next_delay, &mut term).await {
+            break;
+        }
+        next_delay = match runtime.sync_once(app, false).await {
+            Ok(SyncOutcome::RetryProxy) => PROXY_RETRY_DELAY,
+            Ok(SyncOutcome::Complete) => app.config.poll_interval,
+            Err(error) => {
+                warn!("egress check failed: {error}");
+                app.config.poll_interval
+            }
+        };
+    }
+    debug!("daemon stopped");
+    Ok(())
+}
+
+const PROXY_FAILURE_THRESHOLD: usize = 2;
+const PROXY_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScanTrigger {
+    InitialBoot,
+    ProxyEnabled,
+    ProxyDisabled,
+    ProxyEndpointChanged,
+    ProxyIpChanged,
+    LocalIpChanged,
+    Periodic,
+}
+
+impl ScanTrigger {
+    fn message(self) -> &'static str {
+        match self {
+            Self::InitialBoot => {
+                "boot check: running initial egress detection and mirror benchmark"
+            }
+            Self::ProxyEnabled => {
+                "proxy enabled or recovered: switching back to proxy and benchmarking once"
+            }
+            Self::ProxyDisabled => {
+                "proxy disabled or node unreachable: switching to direct and benchmarking once"
+            }
+            Self::ProxyEndpointChanged => {
+                "proxy endpoint changed: updating proxy settings and benchmarking once"
+            }
+            Self::ProxyIpChanged => "proxy exit IP changed: benchmarking mirrors once",
+            Self::LocalIpChanged => {
+                "local public IP changed: benchmarking mirrors once in direct mode"
+            }
+            Self::Periodic => "periodic rebenchmark due: benchmarking mirrors once",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SyncOutcome {
+    Complete,
+    RetryProxy,
+}
+
+struct DaemonRuntime {
+    state: DaemonState,
+    debouncer: ObservationDebouncer,
+    last_benchmark_at: Option<u64>,
+    proxy_failures: usize,
+}
+
+impl DaemonRuntime {
+    fn new(state: DaemonState, stable_samples: usize) -> Self {
+        let mut debouncer = ObservationDebouncer::new(stable_samples);
+        if let Some(observation) = state.last_observation.clone() {
+            debouncer.seed(observation);
+        }
+        let last_benchmark_at = state.last_benchmark_at;
+        Self {
+            state,
+            debouncer,
+            last_benchmark_at,
+            proxy_failures: 0,
+        }
+    }
+
+    async fn sync_once<P: AppPorts>(
+        &mut self,
+        app: &App<P>,
+        startup: bool,
+    ) -> AppResult<SyncOutcome> {
+        if self.state.last_report.is_none() || self.debouncer.stable().is_none() {
+            self.scan_and_commit(app, ScanTrigger::InitialBoot, None)
+                .await?;
+            return Ok(SyncOutcome::Complete);
+        }
+
+        let mut warnings = Vec::new();
+        let check = resolve_egress_detailed(app, false, true, &mut warnings).await?;
+        for warning in warnings {
+            debug!("{warning}");
+        }
+        let observation = check.observation();
+        let previous = self
+            .debouncer
+            .stable()
+            .cloned()
+            .expect("stable observation was checked above");
+
+        if previous.proxied && check.proxy.is_none() {
+            self.proxy_failures += 1;
+            if self.proxy_failures < PROXY_FAILURE_THRESHOLD {
+                let reason = if check.proxy_configured {
+                    "proxy endpoint unreachable"
+                } else {
+                    "proxy endpoint not detected"
+                };
+                warn!(
+                    "{reason} ({}/{}); keeping previous configuration",
+                    self.proxy_failures, PROXY_FAILURE_THRESHOLD
+                );
+                return Ok(SyncOutcome::RetryProxy);
+            }
+        } else {
+            self.proxy_failures = 0;
+        }
+
+        if should_rebenchmark(
+            self.last_benchmark_at,
+            epoch_seconds(),
+            app.config.rebenchmark_interval,
+        ) {
+            self.scan_and_commit(app, ScanTrigger::Periodic, Some(&check))
+                .await?;
+            return Ok(SyncOutcome::Complete);
+        }
+
+        if previous.same_egress(&observation) {
+            if startup {
+                self.reconcile_startup(app, &check).await;
+            }
+            return Ok(SyncOutcome::Complete);
+        }
+
+        if self.debouncer.observe(observation.clone()).is_none() {
+            return Ok(SyncOutcome::Complete);
+        }
+
+        let trigger = classify_scan_trigger(&previous, &observation);
+        self.scan_and_commit(app, trigger, Some(&check)).await?;
+        Ok(SyncOutcome::Complete)
+    }
+
+    async fn reconcile_startup<P: AppPorts>(&self, app: &App<P>, check: &EgressCheck) {
+        let Some(report) = self.state.last_report.as_ref() else {
+            return;
+        };
+        let proxy_endpoint = check
+            .proxy
+            .as_ref()
+            .map(|candidate| candidate.endpoint.clone());
+        match reconcile_runtime_configuration(app, report, proxy_endpoint.as_ref()).await {
+            Ok(()) => info!(
+                "boot check: egress unchanged (proxied={}, country={}, fingerprint={}); reused cached selection without benchmarking",
+                check.proxy.is_some(),
+                check.probe.location.country_code,
+                check.probe.location.ip_hash.as_deref().unwrap_or("-")
+            ),
+            Err(error) => warn!("initial configuration reconciliation failed: {error}"),
+        }
+    }
+
+    async fn scan_and_commit<P: AppPorts>(
+        &mut self,
+        app: &App<P>,
+        trigger: ScanTrigger,
+        check: Option<&EgressCheck>,
+    ) -> AppResult<()> {
+        if let Some(check) = check {
+            info!(
+                "{} (proxied={}, country={}, fingerprint={})",
+                trigger.message(),
+                check.proxy.is_some(),
+                check.probe.location.country_code,
+                check.probe.location.ip_hash.as_deref().unwrap_or("-")
+            );
+        } else {
+            info!("{}", trigger.message());
+        }
+        let report = scan(
             app,
             ScanOptions {
                 direct: false,
                 refresh: false,
             },
         )
-        .await
-        {
-            Ok(report) => {
-                last_benchmark_at = Some(report.generated_at);
-                state = app.ports.state().load().await?;
-                if let Some(observation) = state.last_observation.clone() {
-                    debouncer.seed(observation);
-                }
-            }
-            Err(error) => warn!("initial scan failed: {error}"),
+        .await?;
+        self.last_benchmark_at = Some(report.generated_at);
+        self.state = app.ports.state().load().await?;
+        if let Some(observation) = self.state.last_observation.clone() {
+            self.debouncer.seed(observation);
         }
+        self.proxy_failures = 0;
+        debug!(
+            "scan applied: proxied={}, country={}, selections={}, warnings={}",
+            report.proxied,
+            report.exit_country.as_deref().unwrap_or("-"),
+            report.selections.len(),
+            report.warnings.len()
+        );
+        Ok(())
     }
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|error| AppError::io(format!("install SIGTERM handler: {error}")))?;
+}
 
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
-            _ = term.recv() => break,
-            _ = tokio::time::sleep(app.config.poll_interval) => {}
-        }
-        let mut warnings = Vec::new();
-        match resolve_egress_quick(app, false, &mut warnings).await {
-            Ok((proxy, probe)) => {
-                let observation = observation_key(proxy.as_ref(), &probe);
-                let changed = debouncer.observe(observation).is_some();
-                let due = should_rebenchmark(
-                    last_benchmark_at,
-                    epoch_seconds(),
-                    app.config.rebenchmark_interval,
-                );
-                if changed || due {
-                    info!(
-                        "proxy/egress change detected; refreshing mirrors (proxied={}, country={})",
-                        proxy.is_some(),
-                        probe.location.country_code
-                    );
-                    match scan(
-                        app,
-                        ScanOptions {
-                            direct: false,
-                            refresh: false,
-                        },
-                    )
-                    .await
-                    {
-                        Ok(report) => {
-                            last_benchmark_at = Some(report.generated_at);
-                            state = app.ports.state().load().await?;
-                            if let Some(observation) = state.last_observation.clone() {
-                                debouncer.seed(observation);
-                            }
-                        }
-                        Err(error) => warn!("scan failed: {error}"),
-                    }
-                }
-            }
-            Err(error) => warn!("egress probe failed: {error}"),
-        }
+fn classify_scan_trigger(previous: &ObservationKey, current: &ObservationKey) -> ScanTrigger {
+    if !previous.proxied && current.proxied {
+        ScanTrigger::ProxyEnabled
+    } else if previous.proxied && !current.proxied {
+        ScanTrigger::ProxyDisabled
+    } else if previous.proxy != current.proxy {
+        ScanTrigger::ProxyEndpointChanged
+    } else if current.proxied {
+        ScanTrigger::ProxyIpChanged
+    } else {
+        ScanTrigger::LocalIpChanged
     }
-    debug!("daemon stopped");
-    Ok(())
+}
+
+async fn wait_until_tick(duration: Duration, term: &mut tokio::signal::unix::Signal) -> bool {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => false,
+        _ = term.recv() => false,
+        _ = tokio::time::sleep(duration) => true,
+    }
 }
 
 fn observation_key(proxy: Option<&ProxyCandidate>, probe: &GeoIpProbe) -> ObservationKey {
@@ -936,7 +1206,7 @@ pub fn empty_scan_report() -> ScanReport {
 mod tests {
     use std::sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     use async_trait::async_trait;
@@ -951,20 +1221,49 @@ mod tests {
         SpeedGateway, StateStore, SystemApplyGateway,
     };
 
-    struct FakeProxy(Vec<ProxyCandidate>);
+    struct FakeProxy(Mutex<Vec<ProxyCandidate>>);
+
+    impl FakeProxy {
+        fn new(candidates: Vec<ProxyCandidate>) -> Self {
+            Self(Mutex::new(candidates))
+        }
+
+        fn set(&self, candidates: Vec<ProxyCandidate>) {
+            *self.0.lock().unwrap() = candidates;
+        }
+    }
 
     #[async_trait]
     impl ProxyDiscoverer for FakeProxy {
         async fn discover(&self, _config: &Config) -> AppResult<Vec<ProxyCandidate>> {
-            Ok(self.0.clone())
+            Ok(self.0.lock().unwrap().clone())
         }
     }
 
-    #[derive(Default)]
     struct FakeGeoIp {
         full: AtomicUsize,
         quick: AtomicUsize,
+        direct_quick: AtomicUsize,
         second_faster: bool,
+        fail_proxy: AtomicBool,
+        fail_full: AtomicBool,
+        proxy_ip: Mutex<String>,
+        direct_ip: Mutex<String>,
+    }
+
+    impl Default for FakeGeoIp {
+        fn default() -> Self {
+            Self {
+                full: AtomicUsize::new(0),
+                quick: AtomicUsize::new(0),
+                direct_quick: AtomicUsize::new(0),
+                second_faster: false,
+                fail_proxy: AtomicBool::new(false),
+                fail_full: AtomicBool::new(false),
+                proxy_ip: Mutex::new("proxy-jp".to_owned()),
+                direct_ip: Mutex::new("direct-us".to_owned()),
+            }
+        }
     }
 
     impl FakeGeoIp {
@@ -988,6 +1287,32 @@ mod tests {
                 latency_ms,
             }
         }
+
+        fn current_sample(&self, proxy: Option<&ProxyEndpoint>, latency_ms: f64) -> GeoIpProbe {
+            let mut probe = Self::sample(proxy, latency_ms);
+            probe.location.ip_hash = Some(if proxy.is_some() {
+                self.proxy_ip.lock().unwrap().clone()
+            } else {
+                self.direct_ip.lock().unwrap().clone()
+            });
+            probe
+        }
+
+        fn set_proxy_ip(&self, value: &str) {
+            *self.proxy_ip.lock().unwrap() = value.to_owned();
+        }
+
+        fn set_direct_ip(&self, value: &str) {
+            *self.direct_ip.lock().unwrap() = value.to_owned();
+        }
+
+        fn set_proxy_failure(&self, failed: bool) {
+            self.fail_proxy.store(failed, Ordering::Relaxed);
+        }
+
+        fn set_full_failure(&self, failed: bool) {
+            self.fail_full.store(failed, Ordering::Relaxed);
+        }
     }
 
     #[async_trait]
@@ -998,6 +1323,12 @@ mod tests {
             proxy: Option<&ProxyEndpoint>,
         ) -> AppResult<GeoIpProbe> {
             self.full.fetch_add(1, Ordering::Relaxed);
+            if self.fail_full.load(Ordering::Relaxed) {
+                return Err(AppError::http("injected full GeoIP failure"));
+            }
+            if proxy.is_some() && self.fail_proxy.load(Ordering::Relaxed) {
+                return Err(AppError::http("proxy node is unreachable"));
+            }
             let latency_ms = if self.second_faster
                 && proxy.is_some_and(|endpoint| endpoint.scheme == ProxyScheme::Socks5)
             {
@@ -1005,7 +1336,7 @@ mod tests {
             } else {
                 100.0
             };
-            Ok(Self::sample(proxy, latency_ms))
+            Ok(self.current_sample(proxy, latency_ms))
         }
 
         async fn probe_quick(
@@ -1014,6 +1345,12 @@ mod tests {
             proxy: Option<&ProxyEndpoint>,
         ) -> AppResult<GeoIpProbe> {
             self.quick.fetch_add(1, Ordering::Relaxed);
+            if proxy.is_none() {
+                self.direct_quick.fetch_add(1, Ordering::Relaxed);
+            }
+            if proxy.is_some() && self.fail_proxy.load(Ordering::Relaxed) {
+                return Err(AppError::http("proxy node is unreachable"));
+            }
             let latency_ms = if self.second_faster
                 && proxy.is_some_and(|endpoint| endpoint.scheme == ProxyScheme::Socks5)
             {
@@ -1021,7 +1358,7 @@ mod tests {
             } else {
                 100.0
             };
-            Ok(Self::sample(proxy, latency_ms))
+            Ok(self.current_sample(proxy, latency_ms))
         }
     }
 
@@ -1217,7 +1554,7 @@ mod tests {
 
     fn fakes(with_proxy: bool) -> Fakes {
         Fakes {
-            proxy: FakeProxy(if with_proxy {
+            proxy: FakeProxy::new(if with_proxy {
                 vec![ProxyCandidate::new(
                     ProxyEndpoint::parse("http://127.0.0.1:7897").unwrap(),
                     ProxySource::Loopback,
@@ -1276,6 +1613,8 @@ mod tests {
         .unwrap();
         assert!(!report.proxied);
         assert_eq!(report.exit_country.as_deref(), Some("US"));
+        let state = app.ports.state().load().await.unwrap();
+        assert_eq!(state.last_direct_country.as_deref(), Some("US"));
     }
 
     #[tokio::test]
@@ -1336,7 +1675,7 @@ mod tests {
     #[tokio::test]
     async fn equal_priority_proxy_selection_is_deterministic() {
         let mut ports = fakes(true);
-        ports.proxy = FakeProxy(vec![
+        ports.proxy = FakeProxy::new(vec![
             ProxyCandidate::new(
                 ProxyEndpoint::parse("http://127.0.0.1:7897").unwrap(),
                 ProxySource::Gnome,
@@ -1361,7 +1700,7 @@ mod tests {
     #[tokio::test]
     async fn same_proxy_authority_is_probed_once_across_schemes() {
         let mut ports = fakes(true);
-        ports.proxy = FakeProxy(vec![
+        ports.proxy = FakeProxy::new(vec![
             ProxyCandidate::new(
                 ProxyEndpoint::parse("http://127.0.0.1:7897").unwrap(),
                 ProxySource::Gnome,
@@ -1395,5 +1734,455 @@ mod tests {
             observation_key(Some(&http), &probe),
             observation_key(Some(&socks), &probe)
         );
+    }
+
+    fn proxy_candidate(port: u16) -> ProxyCandidate {
+        ProxyCandidate::new(
+            ProxyEndpoint::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
+            ProxySource::Loopback,
+        )
+    }
+
+    #[tokio::test]
+    async fn boot_check_reuses_remembered_proxy_ip_without_rebenchmarking() {
+        let app = App::new(Config::default(), PathBuf::from("test.toml"), fakes(true));
+        scan(
+            &app,
+            ScanOptions {
+                direct: false,
+                refresh: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.ports.geoip.full.load(Ordering::Relaxed), 1);
+        app.ports.user.applied.lock().unwrap().clear();
+        app.ports.system_apply.applied.lock().unwrap().clear();
+
+        let state = app.ports.state().load().await.unwrap();
+        let mut runtime = DaemonRuntime::new(state, 1);
+        let full_before = app.ports.geoip.full.load(Ordering::Relaxed);
+        let quick_before = app.ports.geoip.quick.load(Ordering::Relaxed);
+        let direct_before = app.ports.geoip.direct_quick.load(Ordering::Relaxed);
+
+        assert_eq!(
+            runtime.sync_once(&app, true).await.unwrap(),
+            SyncOutcome::Complete
+        );
+        assert_eq!(app.ports.geoip.full.load(Ordering::Relaxed), full_before);
+        assert_eq!(
+            app.ports.geoip.quick.load(Ordering::Relaxed),
+            quick_before + 1
+        );
+        assert_eq!(
+            app.ports.geoip.direct_quick.load(Ordering::Relaxed),
+            direct_before
+        );
+        let user_plans = app.ports.user.applied.lock().unwrap();
+        let system_plans = app.ports.system_apply.applied.lock().unwrap();
+        assert_eq!(user_plans.len(), 1);
+        assert_eq!(system_plans.len(), 1);
+        assert!(user_plans[0].proxied);
+        assert!(system_plans[0].proxied);
+    }
+
+    #[tokio::test]
+    async fn proxy_ip_change_triggers_exactly_one_scan() {
+        let app = App::new(Config::default(), PathBuf::from("test.toml"), fakes(true));
+        scan(
+            &app,
+            ScanOptions {
+                direct: false,
+                refresh: true,
+            },
+        )
+        .await
+        .unwrap();
+        let state = app.ports.state().load().await.unwrap();
+        let mut runtime = DaemonRuntime::new(state, 1);
+        let full_before = app.ports.geoip.full.load(Ordering::Relaxed);
+
+        app.ports.geoip.set_proxy_ip("proxy-jp-2");
+        assert_eq!(
+            runtime.sync_once(&app, false).await.unwrap(),
+            SyncOutcome::Complete
+        );
+        assert_eq!(
+            app.ports.geoip.full.load(Ordering::Relaxed),
+            full_before + 1
+        );
+        assert_eq!(app.ports.geoip.direct_quick.load(Ordering::Relaxed), 0);
+        let state = app.ports.state().load().await.unwrap();
+        let observation = state.last_observation.unwrap();
+        assert!(observation.proxied);
+        assert_eq!(observation.fingerprint.as_deref(), Some("proxy-jp-2"));
+
+        assert_eq!(
+            runtime.sync_once(&app, false).await.unwrap(),
+            SyncOutcome::Complete
+        );
+        assert_eq!(
+            app.ports.geoip.full.load(Ordering::Relaxed),
+            full_before + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_toggle_scans_once_for_enable_and_disable() {
+        let app = App::new(Config::default(), PathBuf::from("test.toml"), fakes(false));
+        scan(
+            &app,
+            ScanOptions {
+                direct: false,
+                refresh: true,
+            },
+        )
+        .await
+        .unwrap();
+        let state = app.ports.state().load().await.unwrap();
+        let mut runtime = DaemonRuntime::new(state, 1);
+        app.ports.user.applied.lock().unwrap().clear();
+        app.ports.system_apply.applied.lock().unwrap().clear();
+        let mut full = app.ports.geoip.full.load(Ordering::Relaxed);
+
+        app.ports.proxy.set(vec![proxy_candidate(7897)]);
+        assert_eq!(
+            runtime.sync_once(&app, false).await.unwrap(),
+            SyncOutcome::Complete
+        );
+        assert_eq!(app.ports.geoip.full.load(Ordering::Relaxed), full + 1);
+        full = app.ports.geoip.full.load(Ordering::Relaxed);
+        let state = app.ports.state().load().await.unwrap();
+        assert!(state.last_report.as_ref().unwrap().proxied);
+        assert!(
+            app.ports
+                .user
+                .applied
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .proxied
+        );
+
+        assert_eq!(
+            runtime.sync_once(&app, false).await.unwrap(),
+            SyncOutcome::Complete
+        );
+        assert_eq!(app.ports.geoip.full.load(Ordering::Relaxed), full);
+
+        app.ports.proxy.set(Vec::new());
+        assert_eq!(
+            runtime.sync_once(&app, false).await.unwrap(),
+            SyncOutcome::RetryProxy
+        );
+        assert_eq!(app.ports.geoip.full.load(Ordering::Relaxed), full);
+        assert_eq!(
+            runtime.sync_once(&app, false).await.unwrap(),
+            SyncOutcome::Complete
+        );
+        assert_eq!(app.ports.geoip.full.load(Ordering::Relaxed), full + 1);
+        full = app.ports.geoip.full.load(Ordering::Relaxed);
+        let state = app.ports.state().load().await.unwrap();
+        assert!(!state.last_report.as_ref().unwrap().proxied);
+        assert!(
+            !app.ports
+                .user
+                .applied
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .proxied
+        );
+
+        assert_eq!(
+            runtime.sync_once(&app, false).await.unwrap(),
+            SyncOutcome::Complete
+        );
+        assert_eq!(app.ports.geoip.full.load(Ordering::Relaxed), full);
+    }
+
+    #[tokio::test]
+    async fn boot_grace_avoids_direct_scan_when_proxy_starts_just_after_daemon() {
+        let app = App::new(Config::default(), PathBuf::from("test.toml"), fakes(true));
+        scan(
+            &app,
+            ScanOptions {
+                direct: false,
+                refresh: true,
+            },
+        )
+        .await
+        .unwrap();
+        let state = app.ports.state().load().await.unwrap();
+        let mut runtime = DaemonRuntime::new(state, 1);
+        app.ports.user.applied.lock().unwrap().clear();
+        app.ports.system_apply.applied.lock().unwrap().clear();
+        let full_before = app.ports.geoip.full.load(Ordering::Relaxed);
+
+        app.ports.proxy.set(Vec::new());
+        assert_eq!(
+            runtime.sync_once(&app, true).await.unwrap(),
+            SyncOutcome::RetryProxy
+        );
+        assert_eq!(app.ports.geoip.full.load(Ordering::Relaxed), full_before);
+
+        app.ports.proxy.set(vec![proxy_candidate(7897)]);
+        assert_eq!(
+            runtime.sync_once(&app, true).await.unwrap(),
+            SyncOutcome::Complete
+        );
+        assert_eq!(app.ports.geoip.full.load(Ordering::Relaxed), full_before);
+        let user_plans = app.ports.user.applied.lock().unwrap();
+        assert_eq!(user_plans.len(), 1);
+        assert!(user_plans[0].proxied);
+    }
+
+    #[tokio::test]
+    async fn direct_local_ip_change_scans_once() {
+        let app = App::new(Config::default(), PathBuf::from("test.toml"), fakes(false));
+        scan(
+            &app,
+            ScanOptions {
+                direct: false,
+                refresh: true,
+            },
+        )
+        .await
+        .unwrap();
+        let state = app.ports.state().load().await.unwrap();
+        let mut runtime = DaemonRuntime::new(state, 1);
+        let full_before = app.ports.geoip.full.load(Ordering::Relaxed);
+
+        app.ports.geoip.set_direct_ip("direct-us-2");
+        assert_eq!(
+            runtime.sync_once(&app, false).await.unwrap(),
+            SyncOutcome::Complete
+        );
+        assert_eq!(
+            app.ports.geoip.full.load(Ordering::Relaxed),
+            full_before + 1
+        );
+        let state = app.ports.state().load().await.unwrap();
+        assert_eq!(
+            state.last_observation.unwrap().fingerprint.as_deref(),
+            Some("direct-us-2")
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_proxy_needs_confirmation_then_falls_back_and_recovers() {
+        let app = App::new(Config::default(), PathBuf::from("test.toml"), fakes(true));
+        scan(
+            &app,
+            ScanOptions {
+                direct: false,
+                refresh: true,
+            },
+        )
+        .await
+        .unwrap();
+        let state = app.ports.state().load().await.unwrap();
+        let mut runtime = DaemonRuntime::new(state, 1);
+        let full_before = app.ports.geoip.full.load(Ordering::Relaxed);
+
+        app.ports.geoip.set_proxy_failure(true);
+        assert_eq!(
+            runtime.sync_once(&app, false).await.unwrap(),
+            SyncOutcome::RetryProxy
+        );
+        assert_eq!(app.ports.geoip.full.load(Ordering::Relaxed), full_before);
+        assert!(
+            app.ports
+                .state
+                .load()
+                .await
+                .unwrap()
+                .last_report
+                .unwrap()
+                .proxied
+        );
+
+        assert_eq!(
+            runtime.sync_once(&app, false).await.unwrap(),
+            SyncOutcome::Complete
+        );
+        let full_after_fallback = app.ports.geoip.full.load(Ordering::Relaxed);
+        assert!(full_after_fallback > full_before);
+        let state = app.ports.state().load().await.unwrap();
+        assert!(!state.last_observation.as_ref().unwrap().proxied);
+        assert!(!state.last_report.as_ref().unwrap().proxied);
+        assert!(
+            !app.ports
+                .user
+                .applied
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .proxied
+        );
+
+        assert_eq!(
+            runtime.sync_once(&app, false).await.unwrap(),
+            SyncOutcome::Complete
+        );
+        assert_eq!(
+            app.ports.geoip.full.load(Ordering::Relaxed),
+            full_after_fallback
+        );
+
+        app.ports.geoip.set_proxy_failure(false);
+        assert_eq!(
+            runtime.sync_once(&app, false).await.unwrap(),
+            SyncOutcome::Complete
+        );
+        assert_eq!(
+            app.ports.geoip.full.load(Ordering::Relaxed),
+            full_after_fallback + 1
+        );
+        let state = app.ports.state().load().await.unwrap();
+        assert!(state.last_observation.as_ref().unwrap().proxied);
+        assert!(state.last_report.as_ref().unwrap().proxied);
+        assert!(
+            app.ports
+                .user
+                .applied
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .proxied
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_endpoint_change_updates_proxy_configuration_once() {
+        let app = App::new(Config::default(), PathBuf::from("test.toml"), fakes(true));
+        scan(
+            &app,
+            ScanOptions {
+                direct: false,
+                refresh: true,
+            },
+        )
+        .await
+        .unwrap();
+        let state = app.ports.state().load().await.unwrap();
+        let mut runtime = DaemonRuntime::new(state, 1);
+        let full_before = app.ports.geoip.full.load(Ordering::Relaxed);
+
+        app.ports.proxy.set(vec![proxy_candidate(7890)]);
+        assert_eq!(
+            runtime.sync_once(&app, false).await.unwrap(),
+            SyncOutcome::Complete
+        );
+        assert_eq!(
+            app.ports.geoip.full.load(Ordering::Relaxed),
+            full_before + 1
+        );
+        let state = app.ports.state().load().await.unwrap();
+        assert_eq!(
+            state.last_observation.unwrap().proxy.as_deref(),
+            Some("127.0.0.1:7890")
+        );
+        let user_plans = app.ports.user.applied.lock().unwrap();
+        assert_eq!(
+            user_plans
+                .last()
+                .unwrap()
+                .proxy
+                .as_ref()
+                .map(|proxy| proxy.port),
+            Some(7890)
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_scan_retries_the_same_change() {
+        let app = App::new(Config::default(), PathBuf::from("test.toml"), fakes(true));
+        scan(
+            &app,
+            ScanOptions {
+                direct: false,
+                refresh: true,
+            },
+        )
+        .await
+        .unwrap();
+        let state = app.ports.state().load().await.unwrap();
+        let mut runtime = DaemonRuntime::new(state, 1);
+
+        app.ports.geoip.set_proxy_ip("proxy-jp-2");
+        app.ports.geoip.set_full_failure(true);
+        assert!(runtime.sync_once(&app, false).await.is_err());
+        assert_eq!(
+            runtime
+                .debouncer
+                .stable()
+                .and_then(|observation| observation.fingerprint.as_deref()),
+            Some("proxy-jp")
+        );
+
+        app.ports.geoip.set_full_failure(false);
+        assert_eq!(
+            runtime.sync_once(&app, false).await.unwrap(),
+            SyncOutcome::Complete
+        );
+        let state = app.ports.state().load().await.unwrap();
+        assert_eq!(
+            state.last_observation.unwrap().fingerprint.as_deref(),
+            Some("proxy-jp-2")
+        );
+    }
+
+    #[test]
+    fn incumbent_mirror_stays_in_full_candidate_pool() {
+        let candidates: Vec<_> = (0..3)
+            .map(|index| MirrorCandidate {
+                ecosystem: Ecosystem::Pacman,
+                target: None,
+                name: format!("mirror-{index}"),
+                country_code: "JP".to_owned(),
+                region: "asia".to_owned(),
+                base_url: format!("https://mirror-{index}.example/archlinux"),
+                test_url: None,
+                priority: 100 - index,
+                source: "test".to_owned(),
+                enabled: true,
+            })
+            .collect();
+        let mut pool = candidates[..2].to_vec();
+        include_incumbent(&mut pool, &candidates, Some(&candidates[2].base_url), 2);
+        assert_eq!(pool.len(), 2);
+        assert!(
+            pool.iter()
+                .any(|candidate| candidate.base_url == candidates[2].base_url)
+        );
+    }
+
+    #[test]
+    fn known_direct_country_gets_a_slot_in_proxy_candidate_pool() {
+        let candidates: Vec<_> = [("jp", "JP", 100), ("sg", "SG", 99), ("cn", "CN", 98)]
+            .into_iter()
+            .map(|(name, country, priority)| MirrorCandidate {
+                ecosystem: Ecosystem::Pacman,
+                target: None,
+                name: name.to_owned(),
+                country_code: country.to_owned(),
+                region: "asia".to_owned(),
+                base_url: format!("https://{name}.example/archlinux"),
+                test_url: None,
+                priority,
+                source: "test".to_owned(),
+                enabled: true,
+            })
+            .collect();
+        let mut pool = candidates[..2].to_vec();
+        include_country_candidate(&mut pool, &candidates, "CN", 2);
+        assert_eq!(pool.len(), 2);
+        assert!(pool.iter().any(|candidate| candidate.country_code == "CN"));
+        assert!(pool.iter().all(|candidate| candidate.country_code != "SG"));
     }
 }

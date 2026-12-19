@@ -235,6 +235,10 @@ async fn status(app: &App<Ports>, args: StatusArgs) -> Result<u8, AppError> {
             }
         );
         println!("Exit country:   {}", probe.location.country_code);
+        println!(
+            "Egress IP hash: {}",
+            probe.location.ip_hash.as_deref().unwrap_or("-")
+        );
         println!("Egress latency: {:.1} ms", probe.latency_ms);
         println!("Managers:");
         for manager in &managers {

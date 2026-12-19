@@ -69,7 +69,7 @@ impl GeoIpGateway for HttpGeoIpGateway {
         if votes.is_empty() {
             return Err(last_error.unwrap_or_else(|| AppError::http("no GeoIP source succeeded")));
         }
-        let fallback_hash = votes.iter().find_map(|location| location.ip_hash.clone());
+        let canonical_hash = canonical_ip_hash(&votes);
         let mut location = match geoip_consensus(votes.clone(), config.geoip.min_agreement) {
             Ok(location) => location,
             Err(error) => {
@@ -83,9 +83,7 @@ impl GeoIpGateway for HttpGeoIpGateway {
                 fallback
             }
         };
-        if location.ip_hash.is_none() {
-            location.ip_hash = fallback_hash;
-        }
+        location.ip_hash = canonical_hash;
         Ok(GeoIpProbe {
             location,
             latency_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -100,14 +98,20 @@ impl GeoIpGateway for HttpGeoIpGateway {
         let timeout = probe_timeout(config, proxy);
         let client = build_client(timeout, proxy)?;
         let mut last_error = None;
+        let mut fallback = None;
         for url in &config.geoip.urls {
             let started = Instant::now();
             match fetch_one(&client, url, timeout).await {
                 Ok(location) => {
-                    return Ok(GeoIpProbe {
+                    let has_ip = location.ip_hash.is_some();
+                    let probe = GeoIpProbe {
                         location,
                         latency_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    });
+                    };
+                    if has_ip {
+                        return Ok(probe);
+                    }
+                    fallback.get_or_insert(probe);
                 }
                 Err(error) => {
                     debug!("quick GeoIP source {url} failed: {error}");
@@ -115,8 +119,15 @@ impl GeoIpGateway for HttpGeoIpGateway {
                 }
             }
         }
+        if let Some(probe) = fallback {
+            return Ok(probe);
+        }
         Err(last_error.unwrap_or_else(|| AppError::http("no GeoIP source succeeded")))
     }
+}
+
+fn canonical_ip_hash(votes: &[Location]) -> Option<String> {
+    votes.iter().find_map(|location| location.ip_hash.clone())
 }
 
 fn probe_timeout(config: &Config, proxy: Option<&ProxyEndpoint>) -> Duration {
@@ -306,6 +317,29 @@ mod tests {
         assert_eq!(first.len(), 16);
         assert!(!first.contains("203.0.113.7"));
         assert!(hash_ip("   ").is_none());
+    }
+
+    #[test]
+    fn canonical_ip_hash_follows_configured_source_order() {
+        let votes = vec![
+            Location {
+                country_code: "CN".to_owned(),
+                latitude: 28.2,
+                longitude: 112.9,
+                source: "https://ipwho.is/".to_owned(),
+                agreement: 2,
+                ip_hash: Some("ipv4-first".to_owned()),
+            },
+            Location {
+                country_code: "CN".to_owned(),
+                latitude: 28.2,
+                longitude: 112.9,
+                source: "https://api.ip.sb/geoip".to_owned(),
+                agreement: 2,
+                ip_hash: Some("ipv6-second".to_owned()),
+            },
+        ];
+        assert_eq!(canonical_ip_hash(&votes).as_deref(), Some("ipv4-first"));
     }
 
     #[test]

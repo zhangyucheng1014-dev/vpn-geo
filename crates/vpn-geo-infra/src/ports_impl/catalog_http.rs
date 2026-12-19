@@ -310,7 +310,7 @@ fn parse_arch_status(text: &str) -> AppResult<Vec<MirrorCandidate>> {
             name: format!("arch-{host}-{index}"),
             region: catalog::region_for_country(&country).to_owned(),
             country_code: country,
-            test_url: Some(format!("{base_url}/core/os/{arch}/core.db.tar.gz")),
+            test_url: Some(format!("{base_url}/extra/os/{arch}/extra.db.tar.gz")),
             base_url,
             priority,
             source: "arch-official".to_owned(),
@@ -940,7 +940,7 @@ mod tests {
                 .test_url
                 .as_deref()
                 .unwrap()
-                .contains("/core/os/")
+                .contains("/extra/os/")
         );
         assert_eq!(mirrors[1].country_code, "JP");
     }

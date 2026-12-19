@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
+use log::debug;
 use vpn_geo_app::{AppError, AppResult, ports::SpeedGateway};
 use vpn_geo_domain::{
     config::Config,
@@ -62,13 +63,16 @@ impl SpeedGateway for HttpSpeedGateway {
                             mbps: measurement.mbps,
                             error: None,
                         },
-                        Err(error) => BenchmarkResult {
-                            candidate,
-                            latency_ms: None,
-                            bytes: 0,
-                            mbps: 0.0,
-                            error: Some(error.to_string()),
-                        },
+                        Err(error) => {
+                            debug!("speed benchmark failed for {url}: {error}");
+                            BenchmarkResult {
+                                candidate,
+                                latency_ms: None,
+                                bytes: 0,
+                                mbps: 0.0,
+                                error: Some(error.to_string()),
+                            }
+                        }
                     }
                 }
             })
@@ -89,50 +93,68 @@ async fn measure_one(
     let mut total_bytes = 0u64;
     let mut total_duration = Duration::ZERO;
     let mut first_latency = None;
-    for _ in 0..options.samples {
-        let start = Instant::now();
-        let request = client
-            .get(url)
-            .header("Range", format!("bytes=0-{}", options.bytes - 1))
-            .header("Cache-Control", "no-cache")
-            .timeout(options.timeout)
-            .send();
-        let mut response = tokio::time::timeout(options.timeout, request)
-            .await
-            .map_err(|_| AppError::Timeout("speed request".to_owned()))?
-            .map_err(|error| AppError::http(format!("speed request failed: {error}")))?;
-        if !response.status().is_success() {
-            return Err(AppError::http(format!(
-                "speed request returned HTTP {}",
-                response.status()
-            )));
-        }
-        let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
-        if first_latency.is_none() {
-            first_latency = Some(latency_ms);
-        }
-        let mut sample_bytes = 0u64;
-        while sample_bytes < options.bytes {
-            let chunk = tokio::time::timeout(options.timeout, response.chunk())
-                .await
-                .map_err(|_| AppError::Timeout("speed download".to_owned()))?
-                .map_err(|error| AppError::http(format!("speed download failed: {error}")))?;
-            let Some(chunk) = chunk else {
+    for sample in 0..options.samples {
+        match measure_sample(client, url, options).await {
+            Ok((sample_bytes, duration, latency_ms)) => {
+                first_latency.get_or_insert(latency_ms);
+                total_bytes += sample_bytes;
+                total_duration += duration;
+            }
+            Err(error) if sample == 0 => return Err(error),
+            Err(error) => {
+                debug!(
+                    "speed sample {} failed for {url}; keeping completed samples: {error}",
+                    sample + 1
+                );
                 break;
-            };
-            sample_bytes += (chunk.len() as u64).min(options.bytes - sample_bytes);
+            }
         }
-        if sample_bytes == 0 {
-            return Err(AppError::http("speed request returned an empty body"));
-        }
-        total_bytes += sample_bytes;
-        total_duration += start.elapsed();
     }
     Ok(Measurement {
         latency_ms: first_latency,
         bytes: total_bytes,
         mbps: throughput_mbps(total_bytes, total_duration),
     })
+}
+
+async fn measure_sample(
+    client: &reqwest::Client,
+    url: &str,
+    options: Options,
+) -> AppResult<(u64, Duration, f64)> {
+    let start = Instant::now();
+    let request = client
+        .get(url)
+        .header("Range", format!("bytes=0-{}", options.bytes - 1))
+        .header("Cache-Control", "no-cache")
+        .timeout(options.timeout)
+        .send();
+    let mut response = tokio::time::timeout(options.timeout, request)
+        .await
+        .map_err(|_| AppError::Timeout("speed request".to_owned()))?
+        .map_err(|error| AppError::http(format!("speed request failed: {error}")))?;
+    if !response.status().is_success() {
+        return Err(AppError::http(format!(
+            "speed request returned HTTP {}",
+            response.status()
+        )));
+    }
+    let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let mut sample_bytes = 0u64;
+    while sample_bytes < options.bytes {
+        let chunk = tokio::time::timeout(options.timeout, response.chunk())
+            .await
+            .map_err(|_| AppError::Timeout("speed download".to_owned()))?
+            .map_err(|error| AppError::http(format!("speed download failed: {error}")))?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        sample_bytes += (chunk.len() as u64).min(options.bytes - sample_bytes);
+    }
+    if sample_bytes == 0 {
+        return Err(AppError::http("speed request returned an empty body"));
+    }
+    Ok((sample_bytes, start.elapsed(), latency_ms))
 }
 
 fn throughput_mbps(bytes: u64, duration: Duration) -> f64 {

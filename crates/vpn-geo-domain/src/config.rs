@@ -79,7 +79,7 @@ impl Default for Config {
                 candidate_limit: 8,
                 samples: 2,
                 request_timeout: Duration::from_secs(8),
-                download_bytes: 2 * 1024 * 1024,
+                download_bytes: 1024 * 1024,
                 parallel: 2,
             },
             managers: ManagerConfig {
@@ -278,7 +278,7 @@ impl Config {
             "benchmark.request_timeout",
             benchmark_raw.request_timeout.as_deref().unwrap_or("8s"),
         )?;
-        let download_bytes = benchmark_raw.download_bytes.unwrap_or(2 * 1024 * 1024);
+        let download_bytes = benchmark_raw.download_bytes.unwrap_or(1024 * 1024);
         let parallel = benchmark_raw.parallel.unwrap_or(2);
         if !(1..=100).contains(&candidate_limit)
             || !(1..=20).contains(&samples)
@@ -497,7 +497,7 @@ mod tests {
         assert_eq!(config.geoip.urls.len(), 3);
         assert_eq!(config.benchmark.candidate_limit, 8);
         assert_eq!(config.benchmark.samples, 2);
-        assert_eq!(config.benchmark.download_bytes, 2 * 1024 * 1024);
+        assert_eq!(config.benchmark.download_bytes, 1024 * 1024);
         assert_eq!(config.benchmark.parallel, 2);
         assert!(config.proxy.scan_loopback);
         assert!(config.mirrors.is_empty());

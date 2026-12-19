@@ -277,6 +277,18 @@ pub struct ObservationKey {
     pub fingerprint: Option<String>,
 }
 
+impl ObservationKey {
+    pub fn same_egress(&self, other: &Self) -> bool {
+        if self.proxied != other.proxied || self.proxy != other.proxy {
+            return false;
+        }
+        match (&self.fingerprint, &other.fingerprint) {
+            (Some(left), Some(right)) => left == right,
+            _ => self.country_code == other.country_code,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MirrorCandidate {
     pub ecosystem: Ecosystem,
@@ -399,6 +411,8 @@ pub struct DaemonState {
     #[serde(default)]
     pub last_observation: Option<ObservationKey>,
     #[serde(default)]
+    pub last_direct_country: Option<String>,
+    #[serde(default)]
     pub last_report: Option<ScanReport>,
     #[serde(default)]
     pub last_benchmark_at: Option<u64>,
@@ -417,6 +431,7 @@ impl Default for DaemonState {
         Self {
             schema_version: default_schema(),
             last_observation: None,
+            last_direct_country: None,
             last_report: None,
             last_benchmark_at: None,
             catalog_refreshed_at: None,

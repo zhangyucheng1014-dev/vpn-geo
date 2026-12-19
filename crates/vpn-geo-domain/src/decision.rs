@@ -85,56 +85,81 @@ pub fn candidate_pool(
         );
     };
     let region = catalog::region_for_country(&country);
-    let same_country: Vec<_> = unique
-        .iter()
-        .filter(|candidate| candidate.country_code.eq_ignore_ascii_case(&country))
-        .cloned()
-        .collect();
-    let same_region: Vec<_> = unique
-        .iter()
-        .filter(|candidate| {
-            !candidate.country_code.eq_ignore_ascii_case(&country)
-                && region != "global"
-                && candidate.region.eq_ignore_ascii_case(region)
-        })
-        .cloned()
-        .collect();
-    let global: Vec<_> = unique
-        .iter()
-        .filter(|candidate| {
-            !candidate.country_code.eq_ignore_ascii_case(&country)
-                && (region == "global" || !candidate.region.eq_ignore_ascii_case(region))
-        })
-        .cloned()
-        .collect();
 
     let mut pool = Vec::new();
     let mut seen_pool = HashSet::new();
-    let mut append = |items: &[MirrorCandidate], target: &mut Vec<MirrorCandidate>| {
-        for item in items {
-            if target.len() >= limit {
-                break;
-            }
-            let identity = (item.target.clone(), item.base_url.clone());
+    let mut append = |candidate: &MirrorCandidate, target: &mut Vec<MirrorCandidate>| {
+        if target.len() < limit {
+            let identity = (candidate.target.clone(), candidate.base_url.clone());
             if seen_pool.insert(identity) {
-                target.push(item.clone());
+                target.push(candidate.clone());
             }
         }
     };
 
-    append(&same_country, &mut pool);
-    if pool.len() >= min_count {
-        return (pool, CandidateScope::Country);
+    let mut country_groups: Vec<(String, Vec<MirrorCandidate>)> = Vec::new();
+    for candidate in &unique {
+        let candidate_country = candidate.country_code.to_ascii_uppercase();
+        if let Some((_, group)) = country_groups
+            .iter_mut()
+            .find(|(code, _)| *code == candidate_country)
+        {
+            group.push(candidate.clone());
+        } else {
+            country_groups.push((candidate_country, vec![candidate.clone()]));
+        }
     }
-    append(&same_region, &mut pool);
-    if pool.len() >= min_count {
-        return (pool, CandidateScope::Region);
+
+    if let Some((_, group)) = country_groups.iter().find(|(code, _)| *code == country) {
+        for candidate in group.iter().take(min_count.min(limit)) {
+            append(candidate, &mut pool);
+        }
     }
-    append(&global, &mut pool);
-    let scope = if pool.iter().all(|item| {
-        item.country_code.eq_ignore_ascii_case(&country)
-            || (region != "global" && item.region.eq_ignore_ascii_case(region))
-    }) {
+
+    let mut order: Vec<usize> = country_groups
+        .iter()
+        .enumerate()
+        .filter(|(_, (code, _))| *code != country)
+        .map(|(index, _)| index)
+        .collect();
+    order.sort_by(|&left, &right| {
+        let (left_country, left_group) = &country_groups[left];
+        let (right_country, right_group) = &country_groups[right];
+        let left_same_region =
+            region != "global" && left_group[0].region.eq_ignore_ascii_case(region);
+        let right_same_region =
+            region != "global" && right_group[0].region.eq_ignore_ascii_case(region);
+        right_same_region
+            .cmp(&left_same_region)
+            .then_with(|| right_group.len().cmp(&left_group.len()))
+            .then_with(|| right_group[0].priority.cmp(&left_group[0].priority))
+            .then_with(|| left_country.cmp(right_country))
+    });
+
+    for index in order {
+        if pool.len() >= limit {
+            break;
+        }
+        append(&country_groups[index].1[0], &mut pool);
+    }
+
+    for candidate in &unique {
+        if pool.len() >= limit {
+            break;
+        }
+        append(candidate, &mut pool);
+    }
+
+    let scope = if pool
+        .iter()
+        .all(|item| item.country_code.eq_ignore_ascii_case(&country))
+    {
+        CandidateScope::Country
+    } else if region != "global"
+        && pool
+            .iter()
+            .all(|item| item.region.eq_ignore_ascii_case(region))
+    {
         CandidateScope::Region
     } else {
         CandidateScope::Global
@@ -241,27 +266,71 @@ mod tests {
     }
 
     #[test]
-    fn country_candidates_are_preferred_before_region_and_global() {
+    fn exit_country_keeps_reserved_slots_while_other_countries_are_sampled() {
         let candidates = vec![
-            candidate("jp-1", "JP", "asia", 10),
-            candidate("jp-2", "JP", "asia", 9),
-            candidate("jp-3", "JP", "asia", 8),
-            candidate("sg-1", "SG", "asia", 100),
-            candidate("us-1", "US", "north-america", 100),
+            candidate("jp-1", "JP", "asia", 100),
+            candidate("jp-2", "JP", "asia", 99),
+            candidate("jp-3", "JP", "asia", 98),
+            candidate("jp-4", "JP", "asia", 97),
+            candidate("sg-1", "SG", "asia", 96),
+            candidate("kr-1", "KR", "asia", 95),
+            candidate("cn-1", "CN", "asia", 94),
+            candidate("us-1", "US", "north-america", 93),
+            candidate("de-1", "DE", "europe", 92),
         ];
-        let (pool, scope) = candidate_pool(&candidates, Some("JP"), 3, 12);
-        assert_eq!(scope, CandidateScope::Country);
-        assert!(pool.iter().all(|item| item.country_code == "JP"));
-
-        let small = vec![
-            candidate("jp-1", "JP", "asia", 10),
-            candidate("sg-1", "SG", "asia", 100),
-            candidate("us-1", "US", "north-america", 100),
-        ];
-        let (pool, scope) = candidate_pool(&small, Some("JP"), 3, 12);
+        let (pool, scope) = candidate_pool(&candidates, Some("JP"), 3, 8);
         assert_eq!(scope, CandidateScope::Global);
-        assert_eq!(pool.len(), 3);
-        assert_eq!(pool[0].country_code, "JP");
+        assert_eq!(pool.len(), 8);
+        assert_eq!(
+            pool.iter()
+                .take(3)
+                .map(|item| item.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["jp-1", "jp-2", "jp-3"]
+        );
+        assert!(pool.iter().any(|item| item.name == "cn-1"));
+        assert!(pool.iter().any(|item| item.name == "sg-1"));
+        assert!(pool.iter().any(|item| item.name == "us-1"));
+    }
+
+    #[test]
+    fn region_mirrors_fill_before_distant_regions() {
+        let candidates = vec![
+            candidate("jp-1", "JP", "asia", 100),
+            candidate("jp-2", "JP", "asia", 99),
+            candidate("jp-3", "JP", "asia", 98),
+            candidate("sg-1", "SG", "asia", 96),
+            candidate("cn-1", "CN", "asia", 95),
+            candidate("us-1", "US", "north-america", 100),
+        ];
+        let (pool, scope) = candidate_pool(&candidates, Some("JP"), 3, 5);
+        assert_eq!(scope, CandidateScope::Region);
+        assert!(pool.iter().all(|item| item.region == "asia"));
+        assert!(pool.iter().any(|item| item.name == "cn-1"));
+        assert!(pool.iter().all(|item| item.name != "us-1"));
+        assert!(pool.len() <= 5);
+    }
+
+    #[test]
+    fn larger_mirror_ecosystems_fill_region_slots_before_priority_ties() {
+        let candidates = vec![
+            candidate("jp-1", "JP", "asia", 97),
+            candidate("jp-2", "JP", "asia", 96),
+            candidate("jp-3", "JP", "asia", 95),
+            candidate("cn-1", "CN", "asia", 98),
+            candidate("cn-2", "CN", "asia", 93),
+            candidate("kr-1", "KR", "asia", 98),
+            candidate("kr-2", "KR", "asia", 97),
+            candidate("in-1", "IN", "asia", 99),
+            candidate("sg-1", "SG", "asia", 98),
+            candidate("tw-1", "TW", "asia", 97),
+        ];
+        let (pool, scope) = candidate_pool(&candidates, Some("JP"), 3, 8);
+        assert_eq!(scope, CandidateScope::Region);
+        assert_eq!(pool.len(), 8);
+        assert!(pool.iter().any(|item| item.country_code == "CN"));
+        assert!(pool.iter().any(|item| item.country_code == "KR"));
+        assert!(pool.iter().all(|item| item.region == "asia"));
     }
 
     #[test]

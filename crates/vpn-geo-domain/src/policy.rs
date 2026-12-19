@@ -29,21 +29,26 @@ impl ObservationDebouncer {
     }
 
     pub fn observe(&mut self, observation: ObservationKey) -> Option<ObservationKey> {
-        if self.stable.as_ref() == Some(&observation) {
+        if self
+            .stable
+            .as_ref()
+            .is_some_and(|stable| stable.same_egress(&observation))
+        {
             self.pending = None;
             self.pending_count = 0;
             return None;
         }
-        if self.pending.as_ref() == Some(&observation) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.same_egress(&observation))
+        {
             self.pending_count += 1;
         } else {
             self.pending = Some(observation.clone());
             self.pending_count = 1;
         }
         if self.pending_count >= self.required {
-            self.stable = Some(observation.clone());
-            self.pending = None;
-            self.pending_count = 0;
             Some(observation)
         } else {
             None
@@ -91,6 +96,43 @@ mod tests {
                 .as_deref(),
             Some("US")
         );
+        assert_eq!(
+            debouncer
+                .stable()
+                .and_then(|stable| stable.country_code.as_deref()),
+            Some("JP")
+        );
+        debouncer.seed(observation("US"));
+        assert!(debouncer.observe(observation("US")).is_none());
+    }
+
+    #[test]
+    fn debouncer_does_not_commit_until_scan_succeeds() {
+        let mut debouncer = ObservationDebouncer::new(1);
+        debouncer.seed(observation("JP"));
+        assert!(debouncer.observe(observation("US")).is_some());
+        assert!(debouncer.observe(observation("US")).is_some());
+        assert_eq!(
+            debouncer
+                .stable()
+                .and_then(|stable| stable.country_code.as_deref()),
+            Some("JP")
+        );
+    }
+
+    #[test]
+    fn debouncer_ignores_country_drift_for_the_same_egress_ip() {
+        let mut debouncer = ObservationDebouncer::new(1);
+        let first = ObservationKey {
+            proxied: true,
+            proxy: Some("127.0.0.1:7897".to_owned()),
+            country_code: Some("JP".to_owned()),
+            fingerprint: Some("same-ip".to_owned()),
+        };
+        let mut second = first.clone();
+        second.country_code = Some("KR".to_owned());
+        debouncer.seed(first);
+        assert!(debouncer.observe(second).is_none());
     }
 
     #[test]
